@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/silt-isa",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Aneesh Krishna"]
+repository = "https://github.com/Aneesh495/silt-machine"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
