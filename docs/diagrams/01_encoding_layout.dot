@@ -1,0 +1,18 @@
+digraph EncodingLayout {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.30, ranksep=0.42, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt-1 Canonical Mixed-Width Parcel Encoding"];
+  node [shape=record, style="filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Courier", fontsize=11];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  tag [label="{Parcel 0 Header | bits [1:0] wtag | 00=16b | 01=32b | 10=48b | 11=64b}", fillcolor="#dceaf8"];
+  w16 [label="{W16 Compact (2B) | [15:11] rb/imm5 | [10:6] rd/ra | [5:2] op4 | [1:0]=00}"];
+  w32_alu [label="{W32 ALU (4B) | [31:29] var | [28:23] w_m1 | [22:18] rb | [17:13] ra | [12:8] rd | [7:2] op6 | [1:0]=01}"];
+  w32_mem [label="{W32 BitMem (4B) | [31:24] simm8_bits | [23:18] w_m1 | [17:13] base | [12:8] rt | [7:2] op6 | [1:0]=01}"];
+  w48 [label="{W48 Long (6B) | [47:16] imm32 / simm32_parcel | [15:8] hdr/rd/cond | [7:2] op6 | [1:0]=10}"];
+  w64 [label="{W64 Extended (8B) | [63:16] imm48 / simm48 | [15:8] hdr/rd | [7:2] op6 | [1:0]=11}"];
+
+  tag -> w16;
+  tag -> w32_alu;
+  tag -> w32_mem;
+  tag -> w48;
+  tag -> w64;
+}
