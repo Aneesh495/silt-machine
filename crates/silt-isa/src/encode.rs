@@ -402,7 +402,7 @@ pub fn encode(instr: &Instruction) -> Result<EncodedInstr, IsaError> {
             Ok(enc32(1 | (0x3B << 2) | ((rt.0 as u32) << 8) | (p << 13)))
         }
         Instruction::AdrM { rd, offset_bytes } => {
-            let p = pack_parcel_offset("adr.m offset", *offset_bytes as i64, 19)? as u32;
+            let p = pack_signed("adr.m offset", *offset_bytes as i64, 19)? as u32;
             Ok(enc32(1 | (0x3C << 2) | ((rd.0 as u32) << 8) | (p << 13)))
         }
 
@@ -432,7 +432,7 @@ pub fn encode(instr: &Instruction) -> Result<EncodedInstr, IsaError> {
             Ok(enc48(v))
         }
         Instruction::AdrL { rd, offset_bytes } => {
-            let p = pack_parcel_offset("adr.l offset", *offset_bytes as i64, 32)?;
+            let p = pack_signed("adr.l offset", *offset_bytes as i64, 32)?;
             Ok(enc48(2 | (0x05 << 2) | ((rd.0 as u64) << 8) | (p << 16)))
         }
         Instruction::LdBitL { rt, base, width, bit_off } => {
@@ -474,7 +474,7 @@ pub fn encode(instr: &Instruction) -> Result<EncodedInstr, IsaError> {
             Ok(enc64(v))
         }
         Instruction::AdrpX { rd, offset_bytes } => {
-            let p = pack_parcel_offset("adrp.x offset", *offset_bytes, 48)?;
+            let p = pack_signed("adrp.x offset", *offset_bytes, 48)?;
             let v = 3u64 | (0x01 << 2) | ((rd.0 as u64) << 8) | (p << 16);
             Ok(enc64(v))
         }
