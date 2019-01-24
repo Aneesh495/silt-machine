@@ -1,0 +1,20 @@
+digraph BitMemoryCap {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.40, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt Bit-Addressable Capability Memory and Guards"];
+  node [shape=box, style="rounded,filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Helvetica"];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  cap [label="RegValue::Cap(BitCap)\nregion | bit_offset | base_bit | len_bits | perms | gen"];
+  genchk [label="Generation & Alive Check\n(cap.gen == region.gen)"];
+  permchk [label="Permission Check\n(R / W / X / CAP)"];
+  bndchk [label="128-bit Bounds Check\n[base_bit, base_bit + len_bits)"];
+  xbyte [label="Cross-Byte Bit Extractor / Inserter\n(little-bit-endian, W in 1..=64)"];
+  trap [label="Deterministic Trap\nDangling | PermDenied | OOB | Forgery", fillcolor="#fdecea", color="#8c2d2d", fontcolor="#5a1818"];
+
+  cap -> genchk;
+  genchk -> permchk [label="live"];
+  genchk -> trap [label="stale"];
+  permchk -> bndchk [label="allowed"];
+  permchk -> trap [label="denied"];
+  bndchk -> xbyte [label="in bounds"];
+  bndchk -> trap [label="overflow"];
+}
