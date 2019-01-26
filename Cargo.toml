@@ -5,6 +5,7 @@ members = [
     "crates/silt-obj",
     "crates/silt-asm",
     "crates/silt-vm",
+    "crates/silt-dbg",
 ]
 
 [workspace.package]

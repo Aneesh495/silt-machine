@@ -1,0 +1,13 @@
+[package]
+name = "silt-dbg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+silt-isa = { path = "../silt-isa" }
+silt-obj = { path = "../silt-obj" }
+silt-vm = { path = "../silt-vm" }
+
+[dev-dependencies]
+silt-asm = { path = "../silt-asm" }
