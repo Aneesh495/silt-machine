@@ -1,0 +1,11 @@
+digraph Elf64Layout {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.30, ranksep=0.38, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt AArch64 ELF64 Static Executable Memory Map"];
+  node [shape=record, style="filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Courier", fontsize=11];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  rx [label="{PT_LOAD #0 (R | X, 0x400000) | Elf64_Ehdr (64B) | Elf64_Phdr x2 (112B) | .text (Entry Stub + Lowered A64 + Helpers) | .rodata (+8B guard pad)}", fillcolor="#dceaf8"];
+  rw [label="{PT_LOAD #1 (R | W, 64KiB aligned) | .data | .bss | CapDesc Pool (64KiB) | Heap Meta (16KiB) | Heap Arena (1MiB) | SiltNativeCtx}"];
+  meta [label="{Non-Loaded ELF Metadata | .symtab | .strtab | .shstrtab | Elf64_Shdr[0..8]}"];
+
+  rx -> rw -> meta;
+}
