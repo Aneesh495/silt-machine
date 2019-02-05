@@ -1,0 +1,17 @@
+[package]
+name = "silt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "silt"
+path = "src/main.rs"
+
+[dependencies]
+silt-isa = { path = "../silt-isa" }
+silt-obj = { path = "../silt-obj" }
+silt-asm = { path = "../silt-asm" }
+silt-vm = { path = "../silt-vm" }
+silt-dbg = { path = "../silt-dbg" }
+silt-a64 = { path = "../silt-a64" }
