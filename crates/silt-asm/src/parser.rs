@@ -157,7 +157,10 @@ pub fn parse_source(module_name: &str, file: &str, src: &str) -> Result<ParsedMo
     };
 
     for el in expanded {
-        let toks = lex(&el.file, &el.text)?;
+        let mut toks = lex(&el.file, &el.text)?;
+        for t in &mut toks {
+            t.span.line = el.line;
+        }
         let mut p = LineParser::new(&toks, el.line, &el.file);
         p.parse_line(
             &mut cur_sec,
