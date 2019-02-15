@@ -1,0 +1,132 @@
+; Self-hosting symbol table, relocation list, and text-item IR container in Silt-1.
+
+.global sh_vec_new
+.global sh_vec_len
+.global sh_vec_push_slot
+.global sh_vec_get_slot
+.global sh_symtab_find
+
+.extern sh_buf_new
+.extern sh_buf_data
+.extern sh_buf_len
+.extern sh_streq
+
+.text
+
+; A Vec is a wrapper over ByteBuf with fixed element_bytes:
+; Vec struct (192 bits = 24 bytes):
+;   +0  bits: buf_cap (BitCap)
+;   +64 bits: elem_bytes (u64)
+;   +128 bits: count (u64)
+
+; sh_vec_new(r0 = elem_bytes) -> r0 = Vec cap
+sh_vec_new:
+    enter #0, #2
+    mov.s r16, r0
+    movi r0, #192
+    heap.alloc r17, r0
+    movi r0, #1024
+    call sh_buf_new
+    stcap r0, [r17, #0]
+    stbit.w64 r16, [r17, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r17, #128]
+    mov.s r0, r17
+    leave #0, #2
+    ret
+
+; sh_vec_len(r0 = vec_cap) -> r0 = count
+sh_vec_len:
+    ldbit.l.w64 r0, [r0, #128]
+    ret
+
+; sh_vec_push_slot(r0 = vec_cap) -> r0 = cap pointing to newly allocated zeroed element
+sh_vec_push_slot:
+    enter #0, #4
+    mov.s r16, r0
+    ldcap r17, [r16, #0] ; buf_cap
+    ldbit.u.w64 r18, [r16, #64] ; elem_bytes
+    ldbit.l.w64 r19, [r16, #128] ; count
+
+    ; Ensure buf has elem_bytes extra
+    mov.s r0, r17
+    mov.s r1, r18
+    ; Grow by pushing zero bytes via sh_buf_push_bytes from zero stack buffer
+    shli.w64 r2, r18, #3
+    stack.alloc r1, r2
+    mov.s r2, r18
+    call sh_buf_push_bytes
+
+    addi.w64 r2, r19, #1
+    stbit.l.w64 r2, [r16, #128]
+
+    mov.s r0, r17
+    call sh_buf_data
+    mul.w64.wrap r3, r19, r18
+    shli.w64 r3, r3, #3
+    cap.off r0, r0, r3
+    leave #0, #4
+    ret
+
+; sh_vec_get_slot(r0 = vec_cap, r1 = index) -> r0 = cap pointing to element index
+sh_vec_get_slot:
+    enter #0, #3
+    mov.s r16, r1
+    ldbit.u.w64 r17, [r0, #64] ; elem_bytes
+    ldcap r0, [r0, #0]
+    call sh_buf_data
+    mul.w64.wrap r2, r16, r17
+    shli.w64 r2, r2, #3
+    cap.off r0, r0, r2
+    leave #0, #3
+    ret
+
+; SymEntry layout (48 bytes = 384 bits):
+;   +0  bits: name_cap (stcap)
+;   +64 bits: name_len (u64)
+;   +128 bits: section (0=Text, 1=Rodata, 2=Data, 3=Bss, 4=Extern)
+;   +192 bits: offset (u64)
+;   +256 bits: binding (0=Local, 1=Global, 2=Extern)
+;   +320 bits: mod_id (u64)
+
+; sh_symtab_find(r0 = sym_vec, r1 = name_cap, r2 = name_len, r3 = mod_id_or_neg1) -> r0 = index or -1
+sh_symtab_find:
+    enter #0, #7
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r19, r3
+    call sh_vec_len
+    mov.s r20, r0 ; count
+    mov.s r21, zr ; idx
+.stf_loop:
+    cmp.w64 r21, r20
+    b.hs .stf_none
+    mov.s r0, r16
+    mov.s r1, r21
+    call sh_vec_get_slot
+    mov.s r22, r0
+    ; If mod_id_or_neg1 >= 0, filter by mod_id
+    cmpi.w64 r19, #0
+    b.lt .stf_chk_name
+    ldbit.l.w64 r4, [r22, #320]
+    cmp.w64 r4, r19
+    b.ne .stf_next
+.stf_chk_name:
+    ldcap r0, [r22, #0]
+    ldbit.u.w64 r1, [r22, #64]
+    mov.s r2, r17
+    mov.s r3, r18
+    call sh_streq
+    cbnz r0, .stf_hit
+.stf_next:
+    addi.w64 r21, r21, #1
+    b .stf_loop
+.stf_hit:
+    mov.s r0, r21
+    leave #0, #7
+    ret
+.stf_none:
+    movi r0, #-1
+    leave #0, #7
+    ret
