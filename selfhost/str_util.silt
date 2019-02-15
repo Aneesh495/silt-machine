@@ -1,0 +1,575 @@
+; String, character, integer, register, condition, width, and variant parsers for selfhost toolchain.
+
+.global sh_is_ws
+.global sh_is_digit
+.global sh_is_ident_char
+.global sh_skip_ws
+.global sh_tolower_copy
+.global sh_strdup
+.global sh_parse_int
+.global sh_parse_reg
+.global sh_parse_cond
+.global sh_parse_width
+.global sh_parse_variant
+.global sh_split_dot
+
+.text
+
+; sh_is_ws(r0 = ch) -> r0 = 1/0
+sh_is_ws:
+    cmpi.w32 r0, #' '
+    b.eq .ws_yes
+    cmpi.w32 r0, #'\t'
+    b.eq .ws_yes
+    cmpi.w32 r0, #'\r'
+    b.eq .ws_yes
+    mov.s r0, zr
+    ret
+.ws_yes:
+    movi r0, #1
+    ret
+
+; sh_is_digit(r0 = ch) -> r0 = 1/0
+sh_is_digit:
+    cmpi.w32 r0, #'0'
+    b.lo .dig_no
+    cmpi.w32 r0, #'9'
+    b.hi .dig_no
+    movi r0, #1
+    ret
+.dig_no:
+    mov.s r0, zr
+    ret
+
+; sh_is_ident_char(r0 = ch) -> r0 = 1/0
+sh_is_ident_char:
+    cmpi.w32 r0, #'_'
+    b.eq .id_yes
+    cmpi.w32 r0, #'.'
+    b.eq .id_yes
+    cmpi.w32 r0, #'$'
+    b.eq .id_yes
+    cmpi.w32 r0, #'0'
+    b.lo .id_no
+    cmpi.w32 r0, #'9'
+    b.ls .id_yes
+    cmpi.w32 r0, #'A'
+    b.lo .id_no
+    cmpi.w32 r0, #'Z'
+    b.ls .id_yes
+    cmpi.w32 r0, #'a'
+    b.lo .id_no
+    cmpi.w32 r0, #'z'
+    b.ls .id_yes
+.id_no:
+    mov.s r0, zr
+    ret
+.id_yes:
+    movi r0, #1
+    ret
+
+; sh_skip_ws(r0 = cap, r1 = len, r2 = pos) -> r0 = new_pos
+sh_skip_ws:
+.sw_loop:
+    cmp.w64 r2, r1
+    b.hs .sw_done
+    ldbit.ux.w8 r3, [r0, r2, <<#3]
+    cmpi.w32 r3, #' '
+    b.eq .sw_adv
+    cmpi.w32 r3, #'\t'
+    b.eq .sw_adv
+    cmpi.w32 r3, #'\r'
+    b.eq .sw_adv
+    b .sw_done
+.sw_adv:
+    addi.w64 r2, r2, #1
+    b .sw_loop
+.sw_done:
+    mov.s r0, r2
+    ret
+
+; sh_tolower_copy(r0 = dst_cap, r1 = src_cap, r2 = len)
+sh_tolower_copy:
+    mov.s r3, zr
+.tl_loop:
+    cmp.w64 r3, r2
+    b.hs .tl_done
+    ldbit.ux.w8 r4, [r1, r3, <<#3]
+    cmpi.w32 r4, #'A'
+    b.lo .tl_store
+    cmpi.w32 r4, #'Z'
+    b.hi .tl_store
+    addi.w32 r4, r4, #32
+.tl_store:
+    stbit.x.w8 r4, [r0, r3, <<#3]
+    addi.w64 r3, r3, #1
+    b .tl_loop
+.tl_done:
+    ret
+
+; sh_strdup(r0 = src_cap, r1 = start, r2 = len) -> r0 = new heap cap (len+1 bytes, null terminated)
+sh_strdup:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    addi.w64 r0, r18, #1
+    shli.w64 r0, r0, #3
+    heap.alloc r3, r0
+    shli.w64 r4, r17, #3
+    cap.off r1, r16, r4
+    shli.w64 r5, r18, #3
+    bitslice.copy r3, r1, r5
+    mov.s r4, zr
+    stbit.x.w8 r4, [r3, r18, <<#3]
+    mov.s r0, r3
+    leave #0, #3
+    ret
+
+; sh_parse_int(r0 = cap, r1 = len, r2 = pos) -> r0 = ok(1/0), r1 = val(i64), r2 = new_pos
+; Supports optional leading '-', '0x', '0b', '0o', decimal, '_' separators, and char literal 'c'.
+sh_parse_int:
+    enter #0, #6
+    mov.s r16, r0 ; cap
+    mov.s r17, r1 ; len
+    mov.s r18, r2 ; pos
+    mov.s r19, zr ; neg flag
+    cmp.w64 r18, r17
+    b.hs .pi_fail
+
+    ldbit.ux.w8 r3, [r16, r18, <<#3]
+    ; Char literal '...'
+    cmpi.w32 r3, #'\''
+    b.ne .pi_not_char
+    addi.w64 r18, r18, #1
+    cmp.w64 r18, r17
+    b.hs .pi_fail
+    ldbit.ux.w8 r4, [r16, r18, <<#3]
+    addi.w64 r18, r18, #1
+    cmpi.w32 r4, #'\\'
+    b.ne .pi_char_close
+    cmp.w64 r18, r17
+    b.hs .pi_fail
+    ldbit.ux.w8 r5, [r16, r18, <<#3]
+    addi.w64 r18, r18, #1
+    movi r4, #'\n'
+    cmpi.w32 r5, #'n'
+    b.eq .pi_char_close
+    movi r4, #'\r'
+    cmpi.w32 r5, #'r'
+    b.eq .pi_char_close
+    movi r4, #'\t'
+    cmpi.w32 r5, #'t'
+    b.eq .pi_char_close
+    mov.s r4, zr
+    cmpi.w32 r5, #'0'
+    b.eq .pi_char_close
+    mov.s r4, r5
+.pi_char_close:
+    cmp.w64 r18, r17
+    b.hs .pi_fail
+    ldbit.ux.w8 r5, [r16, r18, <<#3]
+    cmpi.w32 r5, #'\''
+    b.ne .pi_fail
+    addi.w64 r2, r18, #1
+    mov.s r1, r4
+    movi r0, #1
+    leave #0, #6
+    ret
+
+.pi_not_char:
+    cmpi.w32 r3, #'-'
+    b.ne .pi_check_base
+    movi r19, #1
+    addi.w64 r18, r18, #1
+    cmp.w64 r18, r17
+    b.hs .pi_fail
+
+.pi_check_base:
+    movi r20, #10 ; radix
+    mov.s r21, zr ; digit count
+    ldbit.ux.w8 r3, [r16, r18, <<#3]
+    cmpi.w32 r3, #'0'
+    b.ne .pi_digits_start
+    addi.w64 r4, r18, #1
+    cmp.w64 r4, r17
+    b.hs .pi_digits_start
+    ldbit.ux.w8 r5, [r16, r4, <<#3]
+    cmpi.w32 r5, #'x'
+    b.eq .pi_hex
+    cmpi.w32 r5, #'X'
+    b.eq .pi_hex
+    cmpi.w32 r5, #'b'
+    b.eq .pi_bin
+    cmpi.w32 r5, #'B'
+    b.eq .pi_bin
+    cmpi.w32 r5, #'o'
+    b.eq .pi_oct
+    cmpi.w32 r5, #'O'
+    b.eq .pi_oct
+    b .pi_digits_start
+.pi_hex:
+    movi r20, #16
+    addi.w64 r18, r18, #2
+    b .pi_digits_start
+.pi_bin:
+    movi r20, #2
+    addi.w64 r18, r18, #2
+    b .pi_digits_start
+.pi_oct:
+    movi r20, #8
+    addi.w64 r18, r18, #2
+
+.pi_digits_start:
+    mov.s r6, zr ; accumulator
+.pi_loop:
+    cmp.w64 r18, r17
+    b.hs .pi_done
+    ldbit.ux.w8 r3, [r16, r18, <<#3]
+    cmpi.w32 r3, #'_'
+    b.ne .pi_try_dig
+    addi.w64 r18, r18, #1
+    b .pi_loop
+.pi_try_dig:
+    movi r4, #99
+    cmpi.w32 r3, #'0'
+    b.lo .pi_chk_alpha
+    cmpi.w32 r3, #'9'
+    b.hi .pi_chk_alpha
+    subi.w32 r4, r3, #'0'
+    b .pi_chk_radix
+.pi_chk_alpha:
+    cmpi.w32 r3, #'a'
+    b.lo .pi_chk_upper
+    cmpi.w32 r3, #'f'
+    b.hi .pi_done
+    subi.w32 r4, r3, #'a'
+    addi.w32 r4, r4, #10
+    b .pi_chk_radix
+.pi_chk_upper:
+    cmpi.w32 r3, #'A'
+    b.lo .pi_done
+    cmpi.w32 r3, #'F'
+    b.hi .pi_done
+    subi.w32 r4, r3, #'A'
+    addi.w32 r4, r4, #10
+.pi_chk_radix:
+    cmp.w64 r4, r20
+    b.hs .pi_done
+    mul.w64.wrap r6, r6, r20
+    add.w64.wrap r6, r6, r4
+    addi.w64 r21, r21, #1
+    addi.w64 r18, r18, #1
+    b .pi_loop
+
+.pi_done:
+    cbz r21, .pi_fail
+    cbz r19, .pi_pos
+    neg.wrap.w64 r6, r6
+.pi_pos:
+    movi r0, #1
+    mov.s r1, r6
+    mov.s r2, r18
+    leave #0, #6
+    ret
+.pi_fail:
+    mov.s r0, zr
+    mov.s r1, zr
+    mov.s r2, r18
+    leave #0, #6
+    ret
+
+; sh_parse_reg(r0 = cap, r1 = len) -> r0 = reg (0..31) or -1
+sh_parse_reg:
+    enter #0, #2
+    cmpi.w64 r1, #2
+    b.lo .pr_bad
+    cmpi.w64 r1, #3
+    b.hi .pr_bad
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r0, #64
+    stack.alloc r2, r0
+    mov.s r0, r2
+    mov.s r1, r16
+    mov.s r2, r17
+    mov.s r16, r0
+    call sh_tolower_copy
+
+    cmpi.w64 r17, #2
+    b.ne .pr_3
+    ldbit.u.w8 r3, [r16, #0]
+    ldbit.u.w8 r4, [r16, #8]
+    ; fp, lr, sp, zr
+    cmpi.w32 r3, #'f'
+    b.ne .pr_not_fp
+    cmpi.w32 r4, #'p'
+    b.ne .pr_not_fp
+    movi r0, #28
+    leave #0, #2
+    ret
+.pr_not_fp:
+    cmpi.w32 r3, #'l'
+    b.ne .pr_not_lr
+    cmpi.w32 r4, #'r'
+    b.ne .pr_not_lr
+    movi r0, #29
+    leave #0, #2
+    ret
+.pr_not_lr:
+    cmpi.w32 r3, #'s'
+    b.ne .pr_not_sp
+    cmpi.w32 r4, #'p'
+    b.ne .pr_not_sp
+    movi r0, #30
+    leave #0, #2
+    ret
+.pr_not_sp:
+    cmpi.w32 r3, #'z'
+    b.ne .pr_rnum
+    cmpi.w32 r4, #'r'
+    b.ne .pr_rnum
+    movi r0, #31
+    leave #0, #2
+    ret
+
+.pr_3:
+    ; Check xzr
+    ldbit.u.w8 r3, [r16, #0]
+    ldbit.u.w8 r4, [r16, #8]
+    ldbit.u.w8 r5, [r16, #16]
+    cmpi.w32 r3, #'x'
+    b.ne .pr_rnum
+    cmpi.w32 r4, #'z'
+    b.ne .pr_bad
+    cmpi.w32 r5, #'r'
+    b.ne .pr_bad
+    movi r0, #31
+    leave #0, #2
+    ret
+
+.pr_rnum:
+    ldbit.u.w8 r3, [r16, #0]
+    cmpi.w32 r3, #'r'
+    b.ne .pr_bad
+    ldbit.u.w8 r4, [r16, #8]
+    cmpi.w32 r4, #'0'
+    b.lo .pr_bad
+    cmpi.w32 r4, #'9'
+    b.hi .pr_bad
+    subi.w32 r0, r4, #'0'
+    cmpi.w64 r17, #2
+    b.eq .pr_ret
+    ldbit.u.w8 r5, [r16, #16]
+    cmpi.w32 r5, #'0'
+    b.lo .pr_bad
+    cmpi.w32 r5, #'9'
+    b.hi .pr_bad
+    movi r6, #10
+    mul.w32.wrap r0, r0, r6
+    subi.w32 r5, r5, #'0'
+    add.w32.wrap r0, r0, r5
+    cmpi.w32 r0, #32
+    b.hs .pr_bad
+.pr_ret:
+    leave #0, #2
+    ret
+.pr_bad:
+    movi r0, #-1
+    leave #0, #2
+    ret
+
+; sh_parse_cond(r0 = cap, r1 = len) -> r0 = cond (0..15) or -1
+sh_parse_cond:
+    enter #0, #3
+    cmpi.w64 r1, #2
+    b.ne .pc_bad
+    ldbit.u.w8 r16, [r0, #0]
+    ldbit.u.w8 r17, [r0, #8]
+    ; lowercase
+    cmpi.w32 r16, #'A'
+    b.lo .pc_l2
+    cmpi.w32 r16, #'Z'
+    b.hi .pc_l2
+    addi.w32 r16, r16, #32
+.pc_l2:
+    cmpi.w32 r17, #'A'
+    b.lo .pc_match
+    cmpi.w32 r17, #'Z'
+    b.hi .pc_match
+    addi.w32 r17, r17, #32
+.pc_match:
+    shli.w32 r18, r16, #8
+    orr.w32.wrap r18, r18, r17
+    adr r2, cond_table
+    mov.s r3, zr
+.pc_loop:
+    cmpi.w32 r3, #18
+    b.hs .pc_bad
+    ldbit.ux.w16 r4, [r2, r3, <<#5]
+    cmp.w32 r18, r4
+    b.eq .pc_found
+    addi.w32 r3, r3, #1
+    b .pc_loop
+.pc_found:
+    shli.w32 r5, r3, #5
+    addi.w32 r5, r5, #16
+    ldbit.ux.w16 r0, [r2, r5, <<#0]
+    leave #0, #3
+    ret
+.pc_bad:
+    movi r0, #-1
+    leave #0, #3
+    ret
+
+; sh_parse_width(r0 = cap, r1 = len) -> r0 = width (1..64) or -1
+sh_parse_width:
+    enter #0, #2
+    cmpi.w64 r1, #2
+    b.lo .pw_bad
+    ldbit.u.w8 r2, [r0, #0]
+    cmpi.w32 r2, #'w'
+    b.eq .pw_num
+    cmpi.w32 r2, #'W'
+    b.ne .pw_bad
+.pw_num:
+    movi r2, #1
+    call sh_parse_int
+    cbz r0, .pw_bad
+    cmpi.w64 r1, #1
+    b.lo .pw_bad
+    cmpi.w64 r1, #64
+    b.hi .pw_bad
+    mov.s r0, r1
+    leave #0, #2
+    ret
+.pw_bad:
+    movi r0, #-1
+    leave #0, #2
+    ret
+
+; sh_parse_variant(r0 = cap, r1 = len) -> r0 = variant (0..5) or -1
+sh_parse_variant:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    adr r2, s_wrap
+    call sh_streq_lit
+    cbnz r0, .pv_0
+    mov.s r0, r16
+    mov.s r1, r17
+    adr r2, s_satu
+    call sh_streq_lit
+    cbnz r0, .pv_1
+    mov.s r0, r16
+    mov.s r1, r17
+    adr r2, s_sats
+    call sh_streq_lit
+    cbnz r0, .pv_2
+    mov.s r0, r16
+    mov.s r1, r17
+    adr r2, s_trapu
+    call sh_streq_lit
+    cbnz r0, .pv_3
+    mov.s r0, r16
+    mov.s r1, r17
+    adr r2, s_traps
+    call sh_streq_lit
+    cbnz r0, .pv_4
+    mov.s r0, r16
+    mov.s r1, r17
+    adr r2, s_flags
+    call sh_streq_lit
+    cbnz r0, .pv_5
+    movi r0, #-1
+    leave #0, #2
+    ret
+.pv_0:
+    mov.s r0, zr
+    leave #0, #2
+    ret
+.pv_1:
+    movi r0, #1
+    leave #0, #2
+    ret
+.pv_2:
+    movi r0, #2
+    leave #0, #2
+    ret
+.pv_3:
+    movi r0, #3
+    leave #0, #2
+    ret
+.pv_4:
+    movi r0, #4
+    leave #0, #2
+    ret
+.pv_5:
+    movi r0, #5
+    leave #0, #2
+    ret
+
+; sh_split_dot(r0 = cap, r1 = len, r2 = out_parts_cap [max 4 pairs: off, len]) -> r0 = count
+sh_split_dot:
+    mov.s r3, zr ; part count
+    mov.s r4, zr ; start
+    mov.s r5, zr ; idx
+.sd_loop:
+    cmp.w64 r5, r1
+    b.hs .sd_last
+    ldbit.ux.w8 r6, [r0, r5, <<#3]
+    cmpi.w32 r6, #'.'
+    b.ne .sd_next
+    cmpi.w32 r3, #4
+    b.hs .sd_done
+    shli.w32 r7, r3, #7 ; * 128 bits (2 x u64)
+    stbit.x.w64 r4, [r2, r7, <<#0]
+    sub.w64.wrap r8, r5, r4
+    addi.w32 r7, r7, #64
+    stbit.x.w64 r8, [r2, r7, <<#0]
+    addi.w32 r3, r3, #1
+    addi.w64 r4, r5, #1
+.sd_next:
+    addi.w64 r5, r5, #1
+    b .sd_loop
+.sd_last:
+    cmpi.w32 r3, #4
+    b.hs .sd_done
+    shli.w32 r7, r3, #7
+    stbit.x.w64 r4, [r2, r7, <<#0]
+    sub.w64.wrap r8, r1, r4
+    addi.w32 r7, r7, #64
+    stbit.x.w64 r8, [r2, r7, <<#0]
+    addi.w32 r3, r3, #1
+.sd_done:
+    mov.s r0, r3
+    ret
+
+.rodata
+.align 4
+cond_table:
+    ; (char0<<8 | char1), cond_id
+    .u16 0x6571, 0  ; eq
+    .u16 0x6e65, 1  ; ne
+    .u16 0x6373, 2  ; cs
+    .u16 0x6873, 2  ; hs
+    .u16 0x6363, 3  ; cc
+    .u16 0x6c6f, 3  ; lo
+    .u16 0x6d69, 4  ; mi
+    .u16 0x706c, 5  ; pl
+    .u16 0x7673, 6  ; vs
+    .u16 0x7663, 7  ; vc
+    .u16 0x6869, 8  ; hi
+    .u16 0x6c73, 9  ; ls
+    .u16 0x6765, 10 ; ge
+    .u16 0x6c74, 11 ; lt
+    .u16 0x6774, 12 ; gt
+    .u16 0x6c65, 13 ; le
+    .u16 0x616c, 14 ; al
+    .u16 0x6e76, 15 ; nv
+s_wrap:  .asciz "wrap"
+s_satu:  .asciz "satu"
+s_sats:  .asciz "sats"
+s_trapu: .asciz "trapu"
+s_traps: .asciz "traps"
+s_flags: .asciz "flags"
