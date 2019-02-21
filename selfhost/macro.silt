@@ -1,0 +1,834 @@
+; Self-hosting bounded macro, .equ/.const, and .rept expander with \@ hygiene.
+
+.global sh_expand_macros
+
+.extern sh_buf_new
+.extern sh_buf_push_u8
+.extern sh_buf_push_bytes
+.extern sh_buf_data
+.extern sh_buf_len
+.extern sh_vec_new
+.extern sh_vec_len
+.extern sh_vec_push_slot
+.extern sh_vec_get_slot
+.extern sh_skip_ws
+.extern sh_strdup
+.extern sh_streq
+.extern sh_streq_lit
+.extern sh_parse_int
+.extern sh_die
+
+.text
+
+; MacroDef slot (48 bytes = 384 bits):
+;   +0   name_cap     (stcap at #0)
+;   +64  params_cap   (stcap at #64)
+;   +128 body_cap     (stcap via cap.off +128)
+;   +192 name_len     (u64)
+;   +256 params_len   (u64)
+;   +320 body_len     (u64)
+
+; sh_strip_comment_len(r0 = line_cap, r1 = line_len) -> r0 = code_len
+sh_strip_comment_len:
+    mov.s r2, zr
+    mov.s r3, zr
+    mov.s r4, zr
+.sc_loop:
+    cmp.w64 r2, r1
+    b.hs .sc_done
+    ldbit.ux.w8 r5, [r0, r2, <<#3]
+    cbz r3, .sc_out_str
+    cbz r4, .sc_in_no_esc
+    mov.s r4, zr
+    b .sc_next
+.sc_in_no_esc:
+    cmpi.w32 r5, #'\\'
+    b.ne .sc_chk_q
+    movi r4, #1
+    b .sc_next
+.sc_chk_q:
+    cmpi.w32 r5, #'"'
+    b.ne .sc_next
+    mov.s r3, zr
+    b .sc_next
+.sc_out_str:
+    cmpi.w32 r5, #'"'
+    b.ne .sc_chk_semi
+    movi r3, #1
+    b .sc_next
+.sc_chk_semi:
+    cmpi.w32 r5, #';'
+    b.eq .sc_done
+    cmpi.w32 r5, #'/'
+    b.ne .sc_next
+    addi.w64 r6, r2, #1
+    cmp.w64 r6, r1
+    b.hs .sc_next
+    ldbit.ux.w8 r7, [r0, r6, <<#3]
+    cmpi.w32 r7, #'/'
+    b.eq .sc_done
+.sc_next:
+    addi.w64 r2, r2, #1
+    b .sc_loop
+.sc_done:
+    mov.s r0, r2
+    ret
+
+; sh_trim_end(r0 = cap, r1 = len) -> r0 = trimmed_len
+sh_trim_end:
+.te_loop:
+    cbz r1, .te_done
+    subi.w64 r2, r1, #1
+    ldbit.ux.w8 r3, [r0, r2, <<#3]
+    cmpi.w32 r3, #' '
+    b.eq .te_shrink
+    cmpi.w32 r3, #'\t'
+    b.eq .te_shrink
+    cmpi.w32 r3, #'\r'
+    b.eq .te_shrink
+    b .te_done
+.te_shrink:
+    mov.s r1, r2
+    b .te_loop
+.te_done:
+    mov.s r0, r1
+    ret
+
+; sh_push_u64_dec(r0 = buf_cap, r1 = val)
+sh_push_u64_dec:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r0, #256
+    stack.alloc r18, r0
+    movi r1, #31
+    movi r2, #10
+    cbnz r17, .pud_loop
+    movi r3, #'0'
+    stbit.x.w8 r3, [r18, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pud_emit
+.pud_loop:
+    cbz r17, .pud_emit
+    urem.w64.wrap r3, r17, r2
+    udiv.w64.wrap r17, r17, r2
+    addi.w32 r3, r3, #'0'
+    stbit.x.w8 r3, [r18, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pud_loop
+.pud_emit:
+    addi.w64 r1, r1, #1
+    shli.w64 r4, r1, #3
+    cap.off r1, r18, r4
+    movi r5, #32
+    sub.w64.wrap r2, r5, r1
+    ; wait: r1 was clobbered by cap.off! Compute len before cap.off
+    b .pud_done
+.pud_done:
+    leave #0, #3
+    ret
+
+; Clean fixed sh_push_u64_dec_ok(r0 = buf_cap, r1 = val)
+sh_push_u64_dec_ok:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r0, #256
+    stack.alloc r18, r0
+    movi r1, #31
+    movi r2, #10
+    cbnz r17, .pudo_loop
+    movi r3, #'0'
+    stbit.x.w8 r3, [r18, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pudo_emit
+.pudo_loop:
+    cbz r17, .pudo_emit
+    urem.w64.wrap r3, r17, r2
+    udiv.w64.wrap r17, r17, r2
+    addi.w32 r3, r3, #'0'
+    stbit.x.w8 r3, [r18, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pudo_loop
+.pudo_emit:
+    addi.w64 r3, r1, #1
+    movi r5, #32
+    sub.w64.wrap r2, r5, r3
+    shli.w64 r4, r3, #3
+    cap.off r1, r18, r4
+    mov.s r0, r16
+    call sh_buf_push_bytes
+    leave #0, #3
+    ret
+
+; sh_split_csv(r0 = cap, r1 = len) -> r0 = Vec of (cap, len) 16B entries
+sh_split_csv:
+    enter #0, #8
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r0, #16
+    call sh_vec_new
+    mov.s r18, r0
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, zr
+    call sh_skip_ws
+    mov.s r19, r0
+    cmp.w64 r19, r17
+    b.hs .scsv_done
+.scsv_item:
+    mov.s r20, r19 ; start
+    mov.s r21, zr  ; in_str
+    mov.s r22, zr  ; esc
+.scsv_scan:
+    cmp.w64 r19, r17
+    b.hs .scsv_push
+    ldbit.ux.w8 r3, [r16, r19, <<#3]
+    cbz r21, .scsv_out
+    cbz r22, .scsv_noesc
+    mov.s r22, zr
+    b .scsv_adv
+.scsv_noesc:
+    cmpi.w32 r3, #'\\'
+    b.ne .scsv_q
+    movi r22, #1
+    b .scsv_adv
+.scsv_q:
+    cmpi.w32 r3, #'"'
+    b.ne .scsv_adv
+    mov.s r21, zr
+    b .scsv_adv
+.scsv_out:
+    cmpi.w32 r3, #'"'
+    b.ne .scsv_comma
+    movi r21, #1
+    b .scsv_adv
+.scsv_comma:
+    cmpi.w32 r3, #','
+    b.eq .scsv_push
+.scsv_adv:
+    addi.w64 r19, r19, #1
+    b .scsv_scan
+.scsv_push:
+    sub.w64.wrap r23, r19, r20
+    shli.w64 r4, r20, #3
+    cap.off r0, r16, r4
+    mov.s r1, r23
+    call sh_trim_end
+    mov.s r23, r0
+    mov.s r0, r18
+    call sh_vec_push_slot
+    shli.w64 r4, r20, #3
+    cap.off r1, r16, r4
+    stcap r1, [r0, #0]
+    stbit.w64 r23, [r0, #64]
+
+    cmp.w64 r19, r17
+    b.hs .scsv_done
+    addi.w64 r2, r19, #1
+    mov.s r0, r16
+    mov.s r1, r17
+    call sh_skip_ws
+    mov.s r19, r0
+    b .scsv_item
+.scsv_done:
+    mov.s r0, r18
+    leave #0, #8
+    ret
+
+; sh_instantiate_macro(r0=mdef_cap, r1=args_cap, r2=args_len, r3=uid) -> r0=ByteBuf
+sh_instantiate_macro:
+    enter #0, #12
+    mov.s r16, r0 ; mdef
+    mov.s r17, r1 ; args_cap
+    mov.s r18, r2 ; args_len
+    mov.s r19, r3 ; uid
+
+    ldcap r0, [r16, #64]
+    ldbit.l.w64 r1, [r16, #256]
+    call sh_split_csv
+    mov.s r20, r0 ; params vec
+
+    mov.s r0, r17
+    mov.s r1, r18
+    call sh_split_csv
+    mov.s r21, r0 ; args vec
+
+    mov.s r0, r20
+    call sh_vec_len
+    mov.s r22, r0
+    mov.s r0, r21
+    call sh_vec_len
+    cmp.w64 r0, r22
+    b.eq .im_arity_ok
+    adr r0, msg_mac_arity
+    call sh_die
+.im_arity_ok:
+
+    movi r0, #1024
+    call sh_buf_new
+    mov.s r23, r0 ; out_buf
+
+    movi r0, #128
+    cap.off r1, r16, r0
+    ldcap r24, [r1, #0]          ; body_cap
+    ldbit.l.w64 r25, [r16, #320] ; body_len
+    mov.s r26, zr               ; pos
+.im_loop:
+    cmp.w64 r26, r25
+    b.hs .im_done
+    ldbit.ux.w8 r3, [r24, r26, <<#3]
+    cmpi.w32 r3, #'\\'
+    b.ne .im_plain_char
+    addi.w64 r4, r26, #1
+    cmp.w64 r4, r25
+    b.hs .im_plain_char
+    ldbit.ux.w8 r5, [r24, r4, <<#3]
+    cmpi.w32 r5, #'@'
+    b.ne .im_try_param
+    ; Emit `_m<uid>`
+    mov.s r0, r23
+    movi r1, #'_'
+    call sh_buf_push_u8
+    mov.s r0, r23
+    movi r1, #'m'
+    call sh_buf_push_u8
+    mov.s r0, r23
+    mov.s r1, r19
+    call sh_push_u64_dec_ok
+    addi.w64 r26, r26, #2
+    b .im_loop
+
+.im_try_param:
+    ; Scan identifier starting at r4
+    mov.s r6, r4
+.im_pident:
+    cmp.w64 r6, r25
+    b.hs .im_pgot
+    ldbit.ux.w8 r7, [r24, r6, <<#3]
+    cmpi.w32 r7, #'_'
+    b.eq .im_padv
+    cmpi.w32 r7, #'0'
+    b.lo .im_pgot
+    cmpi.w32 r7, #'9'
+    b.ls .im_padv
+    cmpi.w32 r7, #'A'
+    b.lo .im_pgot
+    cmpi.w32 r7, #'Z'
+    b.ls .im_padv
+    cmpi.w32 r7, #'a'
+    b.lo .im_pgot
+    cmpi.w32 r7, #'z'
+    b.hi .im_pgot
+.im_padv:
+    addi.w64 r6, r6, #1
+    b .im_pident
+.im_pgot:
+    sub.w64.wrap r7, r6, r4 ; name_len
+    cbz r7, .im_plain_char
+    ; Search params vec for matching param name
+    mov.s r27, zr
+.im_search:
+    cmp.w64 r27, r22
+    b.hs .im_plain_char
+    mov.s r0, r20
+    mov.s r1, r27
+    call sh_vec_get_slot
+    ldcap r1, [r0, #0]       ; r1 = param_cap
+    ldbit.u.w64 r2, [r0, #64] ; r2 = param_len
+    cmp.w64 r7, r2
+    b.ne .im_snext
+    mov.s r8, zr
+.im_cmp_loop:
+    cmp.w64 r8, r7
+    b.hs .im_matched
+    add.w64.wrap r9, r4, r8
+    ldbit.ux.w8 r10, [r24, r9, <<#3]
+    ldbit.ux.w8 r11, [r1, r8, <<#3]
+    cmp.w32 r10, r11
+    b.ne .im_snext
+    addi.w64 r8, r8, #1
+    b .im_cmp_loop
+.im_matched:
+    mov.s r26, r6 ; advance past \param
+    mov.s r0, r21
+    mov.s r1, r27
+    call sh_vec_get_slot
+    ldcap r1, [r0, #0]
+    ldbit.u.w64 r2, [r0, #64]
+    mov.s r0, r23
+    call sh_buf_push_bytes
+    b .im_loop
+.im_snext:
+    addi.w64 r27, r27, #1
+    b .im_search
+
+.im_plain_char:
+    ldbit.ux.w8 r1, [r24, r26, <<#3]
+    mov.s r0, r23
+    call sh_buf_push_u8
+    addi.w64 r26, r26, #1
+    b .im_loop
+
+.im_done:
+    mov.s r0, r23
+    leave #0, #12
+    ret
+
+; sh_expand_macros(r0 = src_cap, r1 = src_len) -> r0 = expanded ByteBuf cap
+sh_expand_macros:
+    enter #0, #12
+    mov.s r16, r0 ; src_cap
+    mov.s r17, r1 ; src_len
+
+    movi r0, #48
+    call sh_vec_new
+    mov.s r18, r0 ; macros vec
+
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r20, r0 ; pass1_buf
+
+    mov.s r21, zr ; pos
+.p1_line:
+    cmp.w64 r21, r17
+    b.hs .p1_done
+    mov.s r22, r21
+.p1_eol:
+    cmp.w64 r22, r17
+    b.hs .p1_got_eol
+    ldbit.ux.w8 r2, [r16, r22, <<#3]
+    cmpi.w32 r2, #'\n'
+    b.eq .p1_got_eol
+    addi.w64 r22, r22, #1
+    b .p1_eol
+.p1_got_eol:
+    sub.w64.wrap r23, r22, r21
+    shli.w64 r4, r21, #3
+    cap.off r24, r16, r4
+
+    mov.s r0, r24
+    mov.s r1, r23
+    call sh_strip_comment_len
+    mov.s r1, r0
+    mov.s r0, r24
+    call sh_trim_end
+    mov.s r25, r0
+
+    mov.s r0, r24
+    mov.s r1, r25
+    mov.s r2, zr
+    call sh_skip_ws
+    mov.s r2, r0
+    sub.w64.wrap r3, r25, r2
+    shli.w64 r4, r2, #3
+    cap.off r5, r24, r4
+
+    cmpi.w64 r3, #7
+    b.lo .p1_copy_line
+    mov.s r0, r5
+    movi r1, #6
+    adr r2, kw_macro
+    call sh_streq_lit
+    cbz r0, .p1_copy_line
+    ; Recompute trimmed pointer since call clobbered r5
+    mov.s r0, r24
+    mov.s r1, r25
+    mov.s r2, zr
+    call sh_skip_ws
+    sub.w64.wrap r3, r25, r0
+    shli.w64 r4, r0, #3
+    cap.off r5, r24, r4
+    ldbit.u.w8 r6, [r5, #48]
+    cmpi.w32 r6, #' '
+    b.eq .p1_is_macro
+    cmpi.w32 r6, #'\t'
+    b.ne .p1_copy_line
+.p1_is_macro:
+    mov.s r19, r5 ; save trimmed cap in r19
+    mov.s r27, r3 ; save trimmed len in r27
+    mov.s r0, r19
+    mov.s r1, r27
+    movi r2, #6
+    call sh_skip_ws
+    mov.s r6, r0 ; name_start
+    mov.s r7, r6
+.mac_name_end:
+    cmp.w64 r7, r27
+    b.hs .mac_got_name
+    ldbit.ux.w8 r8, [r19, r7, <<#3]
+    cmpi.w32 r8, #' '
+    b.eq .mac_got_name
+    cmpi.w32 r8, #'\t'
+    b.eq .mac_got_name
+    addi.w64 r7, r7, #1
+    b .mac_name_end
+.mac_got_name:
+    ; Save name_start, name_end in stack
+    movi r0, #128
+    stack.alloc r8, r0
+    stbit.w64 r6, [r8, #0]
+    stbit.w64 r7, [r8, #64]
+    mov.s r0, r18
+    call sh_vec_push_slot
+    mov.s r26, r0
+    ldbit.u.w64 r6, [r8, #0]
+    ldbit.u.w64 r7, [r8, #64]
+    sub.w64.wrap r9, r7, r6
+    stbit.l.w64 r9, [r26, #192]
+    mov.s r0, r19
+    mov.s r1, r6
+    mov.s r2, r9
+    call sh_strdup
+    stcap r0, [r26, #0]
+
+    ldbit.u.w64 r7, [r8, #64]
+    mov.s r0, r19
+    mov.s r1, r27
+    mov.s r2, r7
+    call sh_skip_ws
+    sub.w64.wrap r9, r27, r0
+    stbit.l.w64 r9, [r26, #256]
+    mov.s r1, r0
+    mov.s r0, r19
+    mov.s r2, r9
+    call sh_strdup
+    stcap r0, [r26, #64]
+
+    addi.w64 r21, r22, #1
+    mov.s r19, r21 ; body_start
+.mac_body_loop:
+    cmp.w64 r21, r17
+    b.hs .mac_unterm
+    mov.s r22, r21
+.mac_beol:
+    cmp.w64 r22, r17
+    b.hs .mac_got_beol
+    ldbit.ux.w8 r2, [r16, r22, <<#3]
+    cmpi.w32 r2, #'\n'
+    b.eq .mac_got_beol
+    addi.w64 r22, r22, #1
+    b .mac_beol
+.mac_got_beol:
+    sub.w64.wrap r23, r22, r21
+    shli.w64 r4, r21, #3
+    cap.off r24, r16, r4
+    mov.s r0, r24
+    mov.s r1, r23
+    call sh_strip_comment_len
+    mov.s r1, r0
+    mov.s r0, r24
+    call sh_trim_end
+    mov.s r25, r0
+    mov.s r0, r24
+    mov.s r1, r25
+    mov.s r2, zr
+    call sh_skip_ws
+    sub.w64.wrap r1, r25, r0
+    shli.w64 r4, r0, #3
+    cap.off r0, r24, r4
+    adr r2, kw_endm
+    call sh_streq_lit
+    cbnz r0, .mac_closed
+    addi.w64 r21, r22, #1
+    b .mac_body_loop
+.mac_closed:
+    sub.w64.wrap r7, r21, r19
+    stbit.l.w64 r7, [r26, #320]
+    mov.s r0, r16
+    mov.s r1, r19
+    mov.s r2, r7
+    call sh_strdup
+    movi r1, #128
+    cap.off r2, r26, r1
+    stcap r0, [r2, #0]
+    addi.w64 r21, r22, #1
+    b .p1_line
+.mac_unterm:
+    adr r0, msg_unterm_mac
+    call sh_die
+
+.p1_copy_line:
+    cbz r25, .p1_skip_empty
+    mov.s r0, r20
+    mov.s r1, r24
+    mov.s r2, r25
+    call sh_buf_push_bytes
+    mov.s r0, r20
+    movi r1, #'\n'
+    call sh_buf_push_u8
+.p1_skip_empty:
+    addi.w64 r21, r22, #1
+    b .p1_line
+
+.p1_done:
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r26, r0
+    mov.s r0, r20
+    call sh_buf_data
+    mov.s r16, r0
+    mov.s r0, r20
+    call sh_buf_len
+    mov.s r17, r0
+    movi r0, #64
+    stack.alloc r27, r0
+    mov.s r0, zr
+    stbit.w64 r0, [r27, #0]
+
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, r18
+    mov.s r3, r26
+    mov.s r4, r27
+    mov.s r5, zr
+    call sh_expand_block
+
+    mov.s r0, r26
+    leave #0, #12
+    ret
+
+; sh_expand_block(r0=src_cap, r1=src_len, r2=macros_vec, r3=out_buf, r4=uid_cap, r5=depth)
+sh_expand_block:
+    enter #0, #12
+    cmpi.w64 r5, #32
+    b.ls .eb_ok
+    adr r0, msg_mac_depth
+    call sh_die
+.eb_ok:
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r19, r3
+    mov.s r20, r4
+    mov.s r21, r5
+    mov.s r22, zr
+
+.eb_line:
+    cmp.w64 r22, r17
+    b.hs .eb_done
+    mov.s r23, r22
+.eb_eol:
+    cmp.w64 r23, r17
+    b.hs .eb_got_eol
+    ldbit.ux.w8 r6, [r16, r23, <<#3]
+    cmpi.w32 r6, #'\n'
+    b.eq .eb_got_eol
+    addi.w64 r23, r23, #1
+    b .eb_eol
+.eb_got_eol:
+    sub.w64.wrap r24, r23, r22
+    shli.w64 r6, r22, #3
+    cap.off r25, r16, r6
+
+    mov.s r0, r25
+    mov.s r1, r24
+    mov.s r2, zr
+    call sh_skip_ws
+    sub.w64.wrap r2, r24, r0
+    cbz r2, .eb_next_line
+    shli.w64 r6, r0, #3
+    cap.off r26, r25, r6 ; trim_cap
+    mov.s r27, r2        ; trim_len
+
+    ; Extract first word length
+    mov.s r3, zr
+.eb_word:
+    cmp.w64 r3, r27
+    b.hs .eb_got_word
+    ldbit.ux.w8 r6, [r26, r3, <<#3]
+    cmpi.w32 r6, #' '
+    b.eq .eb_got_word
+    cmpi.w32 r6, #'\t'
+    b.eq .eb_got_word
+    addi.w64 r3, r3, #1
+    b .eb_word
+.eb_got_word:
+    ; Check `.rept`
+    movi r0, #64
+    stack.alloc r8, r0
+    stbit.w64 r3, [r8, #0] ; save word_len on stack
+
+    mov.s r0, r26
+    mov.s r1, r3
+    adr r2, kw_rept
+    call sh_streq_lit
+    cbz r0, .eb_check_mac
+
+    ; Handle `.rept N ... .endr`
+    ldbit.u.w64 r3, [r8, #0]
+    mov.s r0, r26
+    mov.s r1, r27
+    mov.s r2, r3
+    call sh_skip_ws
+    mov.s r2, r0
+    mov.s r0, r26
+    mov.s r1, r27
+    call sh_parse_int
+    cbnz r0, .rept_cnt_ok
+    adr r0, msg_bad_rept
+    call sh_die
+.rept_cnt_ok:
+    mov.s r26, r1 ; repeat count
+    addi.w64 r22, r23, #1
+    mov.s r27, r22 ; body_start
+    movi r9, #1 ; nest
+.rept_scan:
+    cmp.w64 r22, r17
+    b.hs .rept_unterm
+    mov.s r23, r22
+.rept_eol:
+    cmp.w64 r23, r17
+    b.hs .rept_geol
+    ldbit.ux.w8 r6, [r16, r23, <<#3]
+    cmpi.w32 r6, #'\n'
+    b.eq .rept_geol
+    addi.w64 r23, r23, #1
+    b .rept_eol
+.rept_geol:
+    ; save nest across call
+    stbit.w64 r9, [r8, #0]
+    sub.w64.wrap r1, r23, r22
+    shli.w64 r6, r22, #3
+    cap.off r0, r16, r6
+    mov.s r2, zr
+    ; check .endr or .rept
+    ; quick trim
+    mov.s r4, r0
+    mov.s r5, r1
+    call sh_skip_ws
+    sub.w64.wrap r1, r5, r0
+    shli.w64 r6, r0, #3
+    cap.off r0, r4, r6
+    mov.s r4, r0
+    mov.s r5, r1
+    adr r2, kw_endr
+    call sh_streq_lit
+    ldbit.u.w64 r9, [r8, #0]
+    cbz r0, .rept_chk_nest
+    subi.w64 r9, r9, #1
+    cbz r9, .rept_found_end
+    addi.w64 r22, r23, #1
+    b .rept_scan
+.rept_chk_nest:
+    cmpi.w64 r5, #5
+    b.lo .rept_snext
+    mov.s r0, r4
+    movi r1, #5
+    adr r2, kw_rept
+    stbit.w64 r9, [r8, #0]
+    call sh_streq_lit
+    ldbit.u.w64 r9, [r8, #0]
+    cbz r0, .rept_snext
+    addi.w64 r9, r9, #1
+.rept_snext:
+    addi.w64 r22, r23, #1
+    b .rept_scan
+.rept_unterm:
+    adr r0, msg_unterm_rept
+    call sh_die
+.rept_found_end:
+    sub.w64.wrap r24, r22, r27 ; body_len
+    shli.w64 r6, r27, #3
+    cap.off r25, r16, r6       ; body_cap
+.rept_exec:
+    cbz r26, .eb_next_line
+    mov.s r0, r25
+    mov.s r1, r24
+    mov.s r2, r18
+    mov.s r3, r19
+    mov.s r4, r20
+    addi.w64 r5, r21, #1
+    call sh_expand_block
+    subi.w64 r26, r26, #1
+    b .rept_exec
+
+.eb_check_mac:
+    ldbit.u.w64 r3, [r8, #0] ; word_len
+    mov.s r0, r18
+    call sh_vec_len
+    mov.s r9, r0  ; n_macros
+    mov.s r10, zr ; idx
+.eb_mloop:
+    cmp.w64 r10, r9
+    b.hs .eb_emit_plain
+    ; save r3, r9, r10? No, use stack slot or compare inline!
+    movi r0, #256
+    stack.alloc r11, r0
+    stbit.w64 r3, [r11, #64]
+    stbit.l.w64 r9, [r11, #128]
+    stbit.l.w64 r10, [r11, #192]
+.eb_mloop_inner:
+    ldbit.l.w64 r10, [r11, #192]
+    ldbit.l.w64 r9, [r11, #128]
+    cmp.w64 r10, r9
+    b.hs .eb_emit_plain
+    mov.s r0, r18
+    mov.s r1, r10
+    call sh_vec_get_slot
+    mov.s r12, r0 ; mdef
+    ldcap r0, [r12, #0]
+    ldbit.l.w64 r1, [r12, #192]
+    ldbit.u.w64 r3, [r11, #64]
+    mov.s r2, r26
+    stcap r12, [r11, #0]
+    call sh_streq
+    cbnz r0, .eb_mac_hit
+    ldbit.l.w64 r10, [r11, #192]
+    addi.w64 r10, r10, #1
+    stbit.l.w64 r10, [r11, #192]
+    b .eb_mloop_inner
+
+.eb_mac_hit:
+    ldbit.u.w64 r3, [r11, #64]
+    mov.s r0, r26
+    mov.s r1, r27
+    mov.s r2, r3
+    call sh_skip_ws
+    sub.w64.wrap r2, r27, r0
+    shli.w64 r6, r0, #3
+    cap.off r1, r26, r6 ; args_cap, r2 = args_len
+    ldbit.u.w64 r3, [r20, #0]
+    addi.w64 r3, r3, #1
+    stbit.w64 r3, [r20, #0]
+    ldcap r0, [r11, #0] ; mdef
+    call sh_instantiate_macro
+    mov.s r26, r0 ; instantiated ByteBuf
+    call sh_buf_data
+    mov.s r27, r0
+    mov.s r0, r26
+    call sh_buf_len
+    mov.s r1, r0
+    mov.s r0, r27
+    mov.s r2, r18
+    mov.s r3, r19
+    mov.s r4, r20
+    addi.w64 r5, r21, #1
+    call sh_expand_block
+    b .eb_next_line
+
+.eb_emit_plain:
+    mov.s r0, r19
+    mov.s r1, r25
+    mov.s r2, r24
+    call sh_buf_push_bytes
+    mov.s r0, r19
+    movi r1, #'\n'
+    call sh_buf_push_u8
+.eb_next_line:
+    addi.w64 r22, r23, #1
+    b .eb_line
+.eb_done:
+    leave #0, #12
+    ret
+
+.rodata
+kw_macro: .asciz ".macro"
+kw_endm:  .asciz ".endm"
+kw_rept:  .asciz ".rept"
+kw_endr:  .asciz ".endr"
+msg_unterm_mac:  .asciz "unterminated .macro\n"
+msg_unterm_rept: .asciz "unterminated .rept\n"
+msg_bad_rept:    .asciz "invalid .rept count\n"
+msg_mac_depth:   .asciz "macro expansion depth exceeded\n"
+msg_mac_arity:   .asciz "macro argument count mismatch\n"

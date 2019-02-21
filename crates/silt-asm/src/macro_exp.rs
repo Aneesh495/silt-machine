@@ -19,6 +19,15 @@ pub struct ExpandedLine {
     pub text: String,
 }
 
+fn strip_directive<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(kw)?;
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Expands `.macro ... .endm` and `.rept N ... .endr` blocks with strict depth and size bounds.
 pub fn expand_macros(file: &str, src: &str) -> Result<Vec<ExpandedLine>, AsmError> {
     let mut macros: HashMap<String, MacroDef> = HashMap::new();
@@ -32,7 +41,7 @@ pub fn expand_macros(file: &str, src: &str) -> Result<Vec<ExpandedLine>, AsmErro
     while idx < lines.len() {
         let line_no = (idx + 1) as u32;
         let trimmed = strip_comment(lines[idx]).trim();
-        if let Some(rest) = trimmed.strip_prefix(".macro") {
+        if let Some(rest) = strip_directive(trimmed, ".macro") {
             let hdr = rest.trim();
             let (name, params) = parse_macro_header(hdr, file, line_no)?;
             idx += 1;
@@ -58,7 +67,7 @@ pub fn expand_macros(file: &str, src: &str) -> Result<Vec<ExpandedLine>, AsmErro
             macros.insert(name, MacroDef { params, body });
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix(".equ").or_else(|| trimmed.strip_prefix(".const")) {
+        if let Some(rest) = strip_directive(trimmed, ".equ").or_else(|| strip_directive(trimmed, ".const")) {
             let parts: Vec<&str> = rest.splitn(2, ',').collect();
             if parts.len() == 2 {
                 equs.insert(parts[0].trim().to_string(), parts[1].trim().to_string());
@@ -109,7 +118,7 @@ fn expand_block(
         }
 
         // `.rept N` ... `.endr`
-        if let Some(rest) = trimmed.strip_prefix(".rept") {
+        if let Some(rest) = strip_directive(trimmed, ".rept") {
             let count: usize = rest.trim().parse().map_err(|_| AsmError {
                 span: SourceSpan { file: file.into(), line: ln, col: 1 },
                 message: format!("invalid `.rept` count `{}`", rest.trim()),
@@ -125,7 +134,7 @@ fn expand_block(
             let mut nest = 1usize;
             while i < lines.len() {
                 let b_trim = strip_comment(&lines[i].1).trim();
-                if b_trim.starts_with(".rept") {
+                if strip_directive(b_trim, ".rept").is_some() {
                     nest += 1;
                 } else if b_trim == ".endr" {
                     nest -= 1;
