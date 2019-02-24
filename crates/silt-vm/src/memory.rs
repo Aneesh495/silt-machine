@@ -75,6 +75,11 @@ impl RegValue {
     }
 
     #[inline]
+    pub fn is_zero(self) -> bool {
+        matches!(self, Self::Bits(0))
+    }
+
+    #[inline]
     pub fn as_cap(self) -> Result<BitCap, TrapReason> {
         match self {
             Self::Cap(c) => Ok(c),

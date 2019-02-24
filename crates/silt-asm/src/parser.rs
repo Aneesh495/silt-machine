@@ -635,7 +635,8 @@ impl<'a> LineParser<'a> {
             "ldi.s" => {
                 let rd = self.expect_reg()?;
                 self.expect_comma()?;
-                let imm = self.expect_imm()? as i8;
+                let raw = self.expect_imm()?;
+                let imm = i8::try_from(raw).map_err(|_| self.err("ldi.s imm out of range"))?;
                 return fixed(Instruction::LdiS { rd, imm });
             }
             "add.s" => return self.parse_r2_compact(|rd, rs| Instruction::AddS { rd, rs }, sp),
@@ -647,7 +648,8 @@ impl<'a> LineParser<'a> {
             "addi.s" => {
                 let rd = self.expect_reg()?;
                 self.expect_comma()?;
-                let imm = self.expect_imm()? as i8;
+                let raw = self.expect_imm()?;
+                let imm = i8::try_from(raw).map_err(|_| self.err("addi.s imm out of range"))?;
                 return fixed(Instruction::AddiS { rd, imm });
             }
             "push.s" => {
@@ -763,7 +765,8 @@ impl<'a> LineParser<'a> {
                 self.expect_comma()?;
                 let base = self.expect_reg()?;
                 self.expect_comma()?;
-                let bit_off = self.expect_imm()? as i8;
+                let raw = self.expect_imm()?;
+                let bit_off = i8::try_from(raw).map_err(|_| self.err("cap.offi offset out of [-128, 127]"))?;
                 return fixed(Instruction::CapOffI { rd, base, bit_off });
             }
             "cap.slice" => return self.parse_r3_fixed(|rd, base, len_bits| Instruction::CapSlice { rd, base, len_bits }, sp),
@@ -777,11 +780,12 @@ impl<'a> LineParser<'a> {
             "ldcap" | "stcap" => {
                 let rt = self.expect_reg()?;
                 self.expect_comma()?;
-                let (base, bit_off) = self.parse_mem_bracket_imm()?;
+                let (base, raw_off) = self.parse_mem_bracket_imm()?;
+                let bit_off = i8::try_from(raw_off).map_err(|_| self.err("ldcap/stcap bit offset out of [-128, 127]"))?;
                 return fixed(if mnem == "ldcap" {
-                    Instruction::LdCap { rt, base, bit_off: bit_off as i8 }
+                    Instruction::LdCap { rt, base, bit_off }
                 } else {
-                    Instruction::StCap { rt, base, bit_off: bit_off as i8 }
+                    Instruction::StCap { rt, base, bit_off }
                 });
             }
             "bitslice.copy" => {
