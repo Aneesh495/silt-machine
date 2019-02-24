@@ -298,14 +298,14 @@ impl OptimizedVm {
                     self.ip = self.slot_for_vaddr(self.get_reg(target))?;
                 }
                 Instruction::Cbz { rt, .. } => {
-                    if self.get_reg(rt).as_bits() == 0 {
+                    if self.get_reg(rt).is_zero() {
                         self.ip = resolved_target_slot.ok_or(TrapReason::InvalidJumpTarget)?;
                     } else {
                         self.ip += 1;
                     }
                 }
                 Instruction::Cbnz { rt, .. } => {
-                    if self.get_reg(rt).as_bits() != 0 {
+                    if !self.get_reg(rt).is_zero() {
                         self.ip = resolved_target_slot.ok_or(TrapReason::InvalidJumpTarget)?;
                     } else {
                         self.ip += 1;
