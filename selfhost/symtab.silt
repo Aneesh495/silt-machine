@@ -13,24 +13,30 @@
 
 .text
 
-; A Vec is a wrapper over ByteBuf with fixed element_bytes:
-; Vec struct (192 bits = 24 bytes):
-;   +0  bits: buf_cap (BitCap)
-;   +64 bits: elem_bytes (u64)
+; A Vec is a capability-safe paged array of 64-element chunks:
+; Vec struct (320 bits = 40 bytes):
+;   +0   bits: spine_cap (BitCap to array of chunk BitCaps)
+;   +64  bits: elem_bytes (u64)
 ;   +128 bits: count (u64)
+;   +192 bits: spine_cap_slots (u64)
+;   +256 bits: num_chunks (u64)
 
 ; sh_vec_new(r0 = elem_bytes) -> r0 = Vec cap
 sh_vec_new:
     enter #0, #2
     mov.s r16, r0
-    movi r0, #192
+    movi r0, #320
     heap.alloc r17, r0
-    movi r0, #1024
-    call sh_buf_new
+    movi r0, #1024 ; 16 chunk slots * 64 bits
+    heap.alloc r0, r0
     stcap r0, [r17, #0]
     stbit.w64 r16, [r17, #64]
     mov.s r1, zr
-    stbit.l.w64 r1, [r17, #128]
+    stbit.l.w64 r1, [r17, #128] ; count = 0
+    movi r1, #16
+    stbit.l.w64 r1, [r17, #192] ; spine_cap_slots = 16
+    mov.s r1, zr
+    stbit.l.w64 r1, [r17, #256] ; num_chunks = 0
     mov.s r0, r17
     leave #0, #2
     ret
@@ -42,43 +48,75 @@ sh_vec_len:
 
 ; sh_vec_push_slot(r0 = vec_cap) -> r0 = cap pointing to newly allocated zeroed element
 sh_vec_push_slot:
-    enter #0, #4
+    enter #0, #8
     mov.s r16, r0
-    ldcap r17, [r16, #0] ; buf_cap
-    ldbit.u.w64 r18, [r16, #64] ; elem_bytes
+    ldcap r17, [r16, #0]         ; spine_cap
+    ldbit.u.w64 r18, [r16, #64]  ; elem_bytes
     ldbit.l.w64 r19, [r16, #128] ; count
+    shri.w64 r20, r19, #6        ; chunk_idx
+    ldbit.l.w64 r21, [r16, #256] ; num_chunks
+    cmp.w64 r20, r21
+    b.lo .vps_have_chunk
 
-    ; Ensure buf has elem_bytes extra
-    mov.s r0, r17
-    mov.s r1, r18
-    ; Grow by pushing zero bytes via sh_buf_push_bytes from zero stack buffer
-    shli.w64 r2, r18, #3
-    stack.alloc r1, r2
-    mov.s r2, r18
-    call sh_buf_push_bytes
+    ; Need new chunk: check spine capacity first
+    ldbit.l.w64 r22, [r16, #192] ; spine_cap_slots
+    cmp.w64 r20, r22
+    b.lo .vps_alloc_chunk
 
+    shli.w64 r22, r22, #1        ; new_slots = old * 2
+    shli.w64 r0, r22, #6         ; bits = new_slots * 64
+    heap.alloc r23, r0           ; new_spine
+    mov.s r0, zr
+.vps_copy_spine:
+    cmp.w64 r0, r21
+    b.hs .vps_copy_done
+    shli.w64 r1, r0, #6
+    cap.off r2, r17, r1
+    ldcap r3, [r2, #0]
+    cap.off r4, r23, r1
+    stcap r3, [r4, #0]
+    addi.w64 r0, r0, #1
+    b .vps_copy_spine
+.vps_copy_done:
+    heap.free r17
+    mov.s r17, r23
+    stcap r17, [r16, #0]
+    stbit.l.w64 r22, [r16, #192]
+
+.vps_alloc_chunk:
+    shli.w64 r0, r18, #9         ; elem_bytes * 64 * 8 bits
+    heap.alloc r22, r0           ; zero-initialized chunk
+    shli.w64 r1, r20, #6
+    cap.off r2, r17, r1
+    stcap r22, [r2, #0]
+    addi.w64 r21, r20, #1
+    stbit.l.w64 r21, [r16, #256]
+
+.vps_have_chunk:
     addi.w64 r2, r19, #1
     stbit.l.w64 r2, [r16, #128]
-
-    mov.s r0, r17
-    call sh_buf_data
-    mul.w64.wrap r3, r19, r18
+    shli.w64 r1, r20, #6
+    cap.off r2, r17, r1
+    ldcap r0, [r2, #0]
+    andi.w64 r3, r19, #63
+    mul.w64.wrap r3, r3, r18
     shli.w64 r3, r3, #3
     cap.off r0, r0, r3
-    leave #0, #4
+    leave #0, #8
     ret
 
 ; sh_vec_get_slot(r0 = vec_cap, r1 = index) -> r0 = cap pointing to element index
 sh_vec_get_slot:
-    enter #0, #3
-    mov.s r16, r1
-    ldbit.u.w64 r17, [r0, #64] ; elem_bytes
-    ldcap r0, [r0, #0]
-    call sh_buf_data
-    mul.w64.wrap r2, r16, r17
-    shli.w64 r2, r2, #3
-    cap.off r0, r0, r2
-    leave #0, #3
+    ldcap r2, [r0, #0]           ; spine_cap
+    ldbit.u.w64 r3, [r0, #64]    ; elem_bytes
+    shri.w64 r0, r1, #6          ; chunk_idx
+    shli.w64 r0, r0, #6
+    cap.off r2, r2, r0
+    ldcap r0, [r2, #0]
+    andi.w64 r1, r1, #63
+    mul.w64.wrap r1, r1, r3
+    shli.w64 r1, r1, #3
+    cap.off r0, r0, r1
     ret
 
 ; SymEntry layout (48 bytes = 384 bits):
@@ -106,11 +144,16 @@ sh_symtab_find:
     mov.s r1, r21
     call sh_vec_get_slot
     mov.s r22, r0
-    ; If mod_id_or_neg1 >= 0, filter by mod_id
+    ; If mod_id_or_neg1 >= 0, filter by mod_id; else filter for global binding (== 1)
     cmpi.w64 r19, #0
-    b.lt .stf_chk_name
+    b.lt .stf_chk_global
     ldbit.l.w64 r4, [r22, #320]
     cmp.w64 r4, r19
+    b.ne .stf_next
+    b .stf_chk_name
+.stf_chk_global:
+    ldbit.l.w64 r4, [r22, #256]
+    cmpi.w64 r4, #1
     b.ne .stf_next
 .stf_chk_name:
     ldcap r0, [r22, #0]
