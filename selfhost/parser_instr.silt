@@ -1,0 +1,2111 @@
+; Self-hosting Silt-1 instruction and @bits parser emitting TextItem IR slots.
+
+.global sh_parse_instruction
+.global sh_parse_atbits
+
+.extern sh_mod_push_text
+.extern sh_mod_set_cap
+.extern sh_tok_skip_comma
+.extern sh_tok_read_ident
+.extern sh_tok_read_reg
+.extern sh_tok_read_imm
+.extern sh_tok_read_sym_or_imm
+.extern sh_parse_cond
+.extern sh_parse_width
+.extern sh_parse_variant
+.extern sh_split_dot
+.extern sh_streq_lit
+.extern sh_skip_ws
+.extern sh_tolower_copy
+.extern sh_enc_relax_word
+.extern sh_enc_alu
+.extern sh_enc_alui
+.extern sh_enc_shifti
+.extern sh_enc_bitop
+.extern sh_enc_cmp
+.extern sh_enc_csel
+.extern sh_enc_movi16
+.extern sh_enc_bitfield
+.extern sh_enc_mem_imm
+.extern sh_enc_mem_idx
+.extern sh_enc_mem_long
+.extern sh_enc_cbz
+.extern sh_enc_enter_leave
+.extern sh_enc_hostcall
+.extern sh_enc_movi32
+.extern sh_enc_movi48
+.extern sh_enc_64_r3
+.extern sh_die
+
+.text
+
+; Helper: push fixed TextItem (r0=mod, r1=kind[1..4], r2=word)
+sh_emit_fixed:
+    enter #0, #3
+    mov.s r16, r1
+    mov.s r17, r2
+    call sh_mod_push_text
+    stbit.w64 r16, [r0, #0]
+    stbit.l.w64 r17, [r0, #128]
+    leave #0, #3
+    ret
+
+; Helper: push relaxable TextItem (r0=mod, r1=kind[5..9], r2=form|forced_bit8|aux<<16, r3=sym_cap, r4=sym_len, r5=addend)
+sh_emit_relax_sym:
+    enter #0, #6
+    mov.s r16, r1
+    mov.s r17, r2
+    mov.s r18, r3
+    mov.s r19, r4
+    mov.s r20, r5
+    call sh_mod_push_text
+    mov.s r21, r0
+    stbit.w64 r16, [r21, #0]
+    stbit.l.w64 r17, [r21, #192]
+    movi r1, #256
+    mov.s r2, r18
+    call sh_mod_set_cap
+    stbit.l.w64 r19, [r21, #320]
+    stbit.l.w64 r20, [r21, #384]
+    leave #0, #6
+    ret
+
+; Skip optional specific ASCII char (r0=cur, r1=ch) -> r0=1 if consumed else 0
+sh_try_char:
+    ldcap r2, [r0, #0]
+    ldbit.u.w64 r3, [r0, #64]
+    ldbit.l.w64 r4, [r0, #128]
+    ; skip ws inline
+.tc_ws:
+    cmp.w64 r4, r3
+    b.hs .tc_no
+    ldbit.ux.w8 r5, [r2, r4, <<#3]
+    cmpi.w32 r5, #' '
+    b.eq .tc_adv
+    cmpi.w32 r5, #'\t'
+    b.ne .tc_chk
+.tc_adv:
+    addi.w64 r4, r4, #1
+    b .tc_ws
+.tc_chk:
+    cmp.w32 r5, r1
+    b.ne .tc_no
+    addi.w64 r4, r4, #1
+    stbit.l.w64 r4, [r0, #128]
+    movi r0, #1
+    ret
+.tc_no:
+    mov.s r0, zr
+    ret
+
+sh_expect_char:
+    enter #0, #1
+    call sh_try_char
+    cbnz r0, .ec_ok
+    adr r0, msg_bad_syntax
+    call sh_die
+.ec_ok:
+    leave #0, #1
+    ret
+
+; sh_parse_atbits(r0=mod, r1=cur)
+sh_parse_atbits:
+    enter #0, #8
+    mov.s r16, r0
+    mov.s r17, r1
+    ; consume `@bits(`
+    ldbit.l.w64 r2, [r17, #128]
+    addi.w64 r2, r2, #5 ; skip "@bits"
+    stbit.l.w64 r2, [r17, #128]
+    mov.s r0, r17
+    movi r1, #'('
+    call sh_expect_char
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r18, r0 ; bit width (16,32,48,64)
+    mov.s r19, zr ; word accumulator
+
+.ab_field_loop:
+    mov.s r0, r17
+    movi r1, #','
+    call sh_try_char
+    cbz r0, .ab_close
+    mov.s r0, r17
+    movi r1, #'['
+    call sh_expect_char
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r20, r0 ; hi
+    mov.s r21, r0 ; lo
+    mov.s r0, r17
+    movi r1, #':'
+    call sh_try_char
+    cbz r0, .ab_rbrack
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r21, r0 ; lo
+.ab_rbrack:
+    mov.s r0, r17
+    movi r1, #']'
+    call sh_expect_char
+    mov.s r0, r17
+    movi r1, #'='
+    call sh_expect_char
+    mov.s r0, r17
+    call sh_tok_read_imm
+    ; place val at lo
+    shl.w64.wrap r0, r0, r21
+    orr.w64.wrap r19, r19, r0
+    b .ab_field_loop
+
+.ab_close:
+    mov.s r0, r17
+    movi r1, #')'
+    call sh_expect_char
+    shri.w64 r1, r18, #4 ; 16->1, 32->2, 48->3, 64->4
+    mov.s r0, r16
+    mov.s r2, r19
+    call sh_emit_fixed
+    leave #0, #8
+    ret
+
+; sh_parse_instruction(r0=mod, r1=cur, r2=mnem_cap, r3=mnem_len)
+sh_parse_instruction:
+    enter #0, #12
+    mov.s r16, r0 ; mod
+    mov.s r17, r1 ; cur
+    mov.s r19, r3 ; mnem_len
+
+    ; Lowercase mnemonic into stack buffer
+    addi.w64 r0, r19, #4
+    shli.w64 r0, r0, #3
+    stack.alloc r18, r0
+    mov.s r0, r18
+    mov.s r1, r2
+    mov.s r2, r19
+    call sh_tolower_copy
+
+.pi_exact_checks:
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_nop
+    call sh_streq_lit
+    cbnz r0, .do_nop
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_ret
+    call sh_streq_lit
+    cbnz r0, .do_ret
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_halt
+    call sh_streq_lit
+    cbnz r0, .do_halt
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_mov
+    call sh_streq_lit
+    cbnz r0, .do_movs
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_mov_s
+    call sh_streq_lit
+    cbnz r0, .do_movs
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_ldi_s
+    call sh_streq_lit
+    cbnz r0, .do_ldis
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_add_s
+    call sh_streq_lit
+    cbnz r0, .do_adds
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_sub_s
+    call sh_streq_lit
+    cbnz r0, .do_subs
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_addi_s
+    call sh_streq_lit
+    cbnz r0, .do_addis
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cmp_s
+    call sh_streq_lit
+    cbnz r0, .do_cmps
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_and_s
+    call sh_streq_lit
+    cbnz r0, .do_ands
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_orr_s
+    call sh_streq_lit
+    cbnz r0, .do_orrs
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_eor_s
+    call sh_streq_lit
+    cbnz r0, .do_eors
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_push_s
+    call sh_streq_lit
+    cbnz r0, .do_pushs
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_pop_s
+    call sh_streq_lit
+    cbnz r0, .do_pops
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_movi
+    call sh_streq_lit
+    cbnz r0, .do_movi
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_movz
+    call sh_streq_lit
+    cbnz r0, .do_movz
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_movk
+    call sh_streq_lit
+    cbnz r0, .do_movk
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_movi32
+    call sh_streq_lit
+    cbnz r0, .do_movi32
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_movi32_s
+    call sh_streq_lit
+    cbnz r0, .do_movi32s
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_movi48
+    call sh_streq_lit
+    cbnz r0, .do_movi48
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_enter
+    call sh_streq_lit
+    cbnz r0, .do_enter
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_leave
+    call sh_streq_lit
+    cbnz r0, .do_leave
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_hostcall
+    call sh_streq_lit
+    cbnz r0, .do_hostcall
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_trap
+    call sh_streq_lit
+    cbnz r0, .do_trap
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_trap_s
+    call sh_streq_lit
+    cbnz r0, .do_traps
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cbz
+    call sh_streq_lit
+    cbnz r0, .do_cbz
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cbnz
+    call sh_streq_lit
+    cbnz r0, .do_cbnz
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_callr
+    call sh_streq_lit
+    cbnz r0, .do_callr
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_br
+    call sh_streq_lit
+    cbnz r0, .do_br
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_rdflags
+    call sh_streq_lit
+    cbnz r0, .do_rdflags
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_wrflags
+    call sh_streq_lit
+    cbnz r0, .do_wrflags
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cap_off
+    call sh_streq_lit
+    cbnz r0, .do_capoff
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cap_offi
+    call sh_streq_lit
+    cbnz r0, .do_capoffi
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cap_slice
+    call sh_streq_lit
+    cbnz r0, .do_capslice
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_cap_perms
+    call sh_streq_lit
+    cbnz r0, .do_capperms
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_stack_alloc
+    call sh_streq_lit
+    cbnz r0, .do_stackalloc
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_heap_alloc
+    call sh_streq_lit
+    cbnz r0, .do_heapalloc
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_heap_free
+    call sh_streq_lit
+    cbnz r0, .do_heapfree
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_ldcap
+    call sh_streq_lit
+    cbnz r0, .do_ldcap
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_stcap
+    call sh_streq_lit
+    cbnz r0, .do_stcap
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_bs_copy
+    call sh_streq_lit
+    cbnz r0, .do_bscopy
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, m_capmode
+    call sh_streq_lit
+    cbnz r0, .do_capmode
+
+    ; Split mnemonic on '.' into up to 4 parts (4 * 16B = 64B = 512 bits)
+    movi r0, #512
+    stack.alloc r20, r0 ; parts array: [off, len] pairs
+    mov.s r0, r18
+    mov.s r1, r19
+    mov.s r2, r20
+    call sh_split_dot
+    mov.s r21, r0 ; nparts
+
+    ; Part 0 cap/len
+    ldbit.u.w64 r22, [r20, #0]
+    ldbit.u.w64 r23, [r20, #64]
+    shli.w64 r4, r22, #3
+    cap.off r22, r18, r4 ; p0_cap, r23=p0_len
+
+    ; Check branch/call/tail/adr/csel/setcc/cap.query/bitmem/width-alu
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_b
+    call sh_streq_lit
+    cbnz r0, .dot_b
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_call
+    call sh_streq_lit
+    cbnz r0, .dot_call
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_tail
+    call sh_streq_lit
+    cbnz r0, .dot_tail
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_adr
+    call sh_streq_lit
+    cbnz r0, .dot_adr
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_csel
+    call sh_streq_lit
+    cbnz r0, .dot_csel
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_setcc
+    call sh_streq_lit
+    cbnz r0, .dot_setcc
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_cap
+    call sh_streq_lit
+    cbnz r0, .dot_capq
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_ldbit
+    call sh_streq_lit
+    cbnz r0, .dot_bitmem
+
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, p_stbit
+    call sh_streq_lit
+    cbnz r0, .dot_bitmem
+
+    b .dot_width_alu
+
+; --- Exact 16-bit & fixed handlers ---
+.do_nop:
+    mov.s r0, r16
+    movi r1, #1
+    mov.s r2, zr
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.do_ret:
+    mov.s r0, r16
+    movi r1, #1
+    movi r2, #0x04
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.do_halt:
+    mov.s r0, r16
+    movi r1, #1
+    movi r2, #0x08
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.do_traps:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    shli.w32 r0, r0, #6
+    orri.w32 r2, r0, #0x0c
+    mov.s r0, r16
+    movi r1, #1
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.do_trap:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    shli.w32 r0, r0, #8
+    orri.w32 r2, r0, #0xe5
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_movs:
+    movi r24, #0x10
+    b .do_r2_16
+.do_adds:
+    movi r24, #0x18
+    b .do_r2_16
+.do_subs:
+    movi r24, #0x1c
+    b .do_r2_16
+.do_cmps:
+    movi r24, #0x24
+    b .do_r2_16
+.do_ands:
+    movi r24, #0x28
+    b .do_r2_16
+.do_orrs:
+    movi r24, #0x2c
+    b .do_r2_16
+.do_eors:
+    movi r24, #0x30
+.do_r2_16:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #11
+    shli.w32 r25, r25, #6
+    orr.w32.wrap r2, r24, r25
+    orr.w32.wrap r2, r2, r0
+    mov.s r0, r16
+    movi r1, #1
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_ldis:
+    movi r24, #0x14
+    b .do_ri_16
+.do_addis:
+    movi r24, #0x20
+.do_ri_16:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    andi.w32 r0, r0, #0x1f
+    shli.w32 r0, r0, #11
+    shli.w32 r25, r25, #6
+    orr.w32.wrap r2, r24, r25
+    orr.w32.wrap r2, r2, r0
+    mov.s r0, r16
+    movi r1, #1
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_pushs:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #6
+    orri.w32 r2, r0, #0x3c
+    mov.s r0, r16
+    movi r1, #1
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.do_pops:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #6
+    orri.w32 r2, r0, #0x3c
+    movi r3, #0x8000
+    orr.w32.wrap r2, r2, r3
+    mov.s r0, r16
+    movi r1, #1
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_movi:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r25, r0 ; val
+    cmpi.w64 r25, #-16
+    b.lt .mi_chk16
+    cmpi.w64 r25, #15
+    b.gt .mi_chk16
+    andi.w32 r0, r25, #0x1f
+    shli.w32 r0, r0, #11
+    shli.w32 r24, r24, #6
+    orr.w32.wrap r2, r0, r24
+    orri.w32 r2, r2, #0x14
+    mov.s r0, r16
+    movi r1, #1
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.mi_chk16:
+    movi32 r3, #0xFFFF
+    cmp.w64 r25, r3
+    b.hi .mi_chk32
+    mov.s r0, r24
+    mov.s r1, zr
+    mov.s r2, zr
+    mov.s r3, r25
+    call sh_enc_movi16
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.mi_chk32:
+    movi32 r3, #0x7FFFFFFF
+    cmp.w64 r25, r3
+    b.gt .mi_chk32u
+    movi32 r3, #0x80000000
+    sext.w32 r3, r3
+    cmp.w64 r25, r3
+    b.lt .mi_48
+    mov.s r0, r24
+    mov.s r1, zr
+    cmpi.w64 r25, #0
+    b.ge .mi_32_go
+    movi r1, #1
+    b .mi_32_go
+.mi_chk32u:
+    movi32 r3, #0xFFFFFFFF
+    cmp.w64 r25, r3
+    b.hi .mi_48
+    mov.s r0, r24
+    mov.s r1, zr
+.mi_32_go:
+    mov.s r2, r25
+    call sh_enc_movi32
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #3
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.mi_48:
+    mov.s r0, r24
+    mov.s r1, zr
+    movi48 r3, #0xFFFFFFFFFFFF
+    and.w64.wrap r2, r25, r3
+    call sh_enc_movi48
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #4
+    call sh_emit_fixed
+    shri.w64 r3, r25, #48
+    cbz r3, .mi_done
+    mov.s r0, r24
+    movi r1, #3
+    movi r2, #1
+    call sh_enc_movi16
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+.mi_done:
+    leave #0, #12
+    ret
+
+.do_movz:
+    mov.s r24, zr
+    b .do_movzk
+.do_movk:
+    movi r24, #1
+.do_movzk:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r26, r0 ; imm16
+    mov.s r27, zr ; hw=0
+    mov.s r0, r17
+    movi r1, #','
+    call sh_try_char
+    cbz r0, .mzk_emit
+    mov.s r0, r17
+    call sh_tok_read_ident ; "lsl"
+    mov.s r0, r17
+    call sh_tok_read_imm
+    shri.w32 r27, r0, #4
+.mzk_emit:
+    mov.s r0, r25
+    mov.s r1, r27
+    mov.s r2, r24
+    mov.s r3, r26
+    call sh_enc_movi16
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_movi32:
+    mov.s r24, zr
+    b .dm32_go
+.do_movi32s:
+    movi r24, #1
+.dm32_go:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_sym_or_imm
+    cbz r0, .dm32_imm
+    ; sym reloc
+    mov.s r26, r0
+    mov.s r27, r1
+    mov.s r0, r16
+    call sh_mod_push_text
+    movi r1, #12 ; Movi32Sym
+    stbit.w64 r1, [r0, #0]
+    stbit.l.w64 r25, [r0, #192]
+    mov.s r2, r26
+    movi r1, #256
+    mov.s r26, r0
+    call sh_mod_set_cap
+    stbit.l.w64 r27, [r26, #320]
+    leave #0, #12
+    ret
+.dm32_imm:
+    mov.s r0, r25
+    mov.s r1, r24
+    call sh_enc_movi32
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #3
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_movi48:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r2, r0
+    mov.s r0, r24
+    mov.s r1, zr
+    call sh_enc_movi48
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #4
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_enter:
+    mov.s r24, zr
+    b .do_el
+.do_leave:
+    movi r24, #1
+.do_el:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r2, r0
+    mov.s r1, r25
+    mov.s r0, r24
+    call sh_enc_enter_leave
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_hostcall:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r24, r0
+    mov.s r25, zr
+    mov.s r0, r17
+    movi r1, #','
+    call sh_try_char
+    cbz r0, .dh_go
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r25, r0
+.dh_go:
+    mov.s r0, r24
+    mov.s r1, r25
+    call sh_enc_hostcall
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_cbz:
+    mov.s r24, zr
+    b .do_cbz_go
+.do_cbnz:
+    movi r24, #1
+.do_cbz_go:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_sym_or_imm
+    cbz r0, .dcbz_imm
+    movi r3, #10
+    add.w32.wrap r3, r3, r24 ; 10=CbzSym, 11=CbnzSym
+    mov.s r4, r0
+    mov.s r5, r1
+    mov.s r0, r16
+    mov.s r1, r3
+    mov.s r3, r4
+    mov.s r4, r5
+    mov.s r5, r2
+    mov.s r2, r25
+    call sh_emit_relax_sym
+    leave #0, #12
+    ret
+.dcbz_imm:
+    mov.s r0, r24
+    mov.s r1, r25
+    call sh_enc_cbz
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_callr:
+    movi r24, #0xcd ; 1 | (0x33 << 2)
+    b .do_r1_32
+.do_br:
+    movi r24, #0xd1 ; 1 | (0x34 << 2)
+    b .do_r1_32
+.do_heapfree:
+    movi r24, #0xbd ; 1 | (0x2f << 2)
+    b .do_r1_32
+.do_rdflags:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #13
+    orri.w32 r2, r0, #0x7d
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.do_wrflags:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #13
+    orri.w32 r2, r0, #0x7d
+    movi r3, #0x100
+    orr.w32.wrap r2, r2, r3
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_r1_32:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #8
+    orr.w32.wrap r2, r24, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_capoff:
+    movi r24, #0xa1 ; 0x28
+    b .do_r3_plain
+.do_capslice:
+    movi r24, #0xa9 ; 0x2a
+    b .do_r3_plain
+.do_capperms:
+    movi r24, #0xad ; 0x2b
+.do_r3_plain:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #18
+    shli.w32 r26, r26, #13
+    shli.w32 r25, r25, #8
+    orr.w32.wrap r2, r24, r25
+    orr.w32.wrap r2, r2, r26
+    orr.w32.wrap r2, r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_stackalloc:
+    movi r24, #0xb5 ; 0x2d
+    b .do_r2_32
+.do_heapalloc:
+    movi r24, #0xb9 ; 0x2e
+.do_r2_32:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #13
+    shli.w32 r25, r25, #8
+    orr.w32.wrap r2, r24, r25
+    orr.w32.wrap r2, r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_capoffi:
+    movi r24, #0x29
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r4, r0
+    mov.s r0, r24
+    mov.s r1, r25
+    mov.s r2, r26
+    movi r3, #1
+    call sh_enc_mem_imm
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_ldcap:
+    movi r24, #0x26
+    b .do_memcap
+.do_stcap:
+    movi r24, #0x27
+.do_memcap:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    movi r1, #'['
+    call sh_expect_char
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r23, zr
+    mov.s r0, r17
+    movi r1, #','
+    call sh_try_char
+    cbz r0, .dmc_rb
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r23, r0
+.dmc_rb:
+    mov.s r0, r17
+    movi r1, #']'
+    call sh_expect_char
+    mov.s r0, r24
+    mov.s r1, r25
+    mov.s r2, r26
+    movi r3, #1
+    mov.s r4, r23
+    call sh_enc_mem_imm
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_bscopy:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r3, r0
+    mov.s r2, r25
+    mov.s r1, r24
+    movi r0, #0x02
+    call sh_enc_64_r3
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #4
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.do_capmode:
+    mov.s r0, r17
+    call sh_tok_read_ident
+    adr r2, s_unchecked
+    call sh_streq_lit
+    shli.w64 r0, r0, #8
+    orri.w64 r2, r0, #0x0f
+    mov.s r0, r16
+    movi r1, #4
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+; --- Dotted handlers ---
+; r20=parts array, r21=nparts
+.dot_get_part:
+    shli.w32 r1, r0, #7
+    ldbit.ux.w64 r2, [r20, r1, <<#0]
+    addi.w32 r1, r1, #64
+    ldbit.ux.w64 r1, [r20, r1, <<#0]
+    shli.w64 r2, r2, #3
+    cap.off r0, r18, r2
+    ret
+
+.dot_b:
+    ; b | b.s | b.m | b.l | b.cond | b.cond.s/.m/.l
+    cmpi.w32 r21, #1
+    b.eq .db_plain
+    movi r0, #1
+    call .dot_get_part
+    ; Check size s/m/l
+    cmpi.w64 r1, #1
+    b.ne .db_cond
+    ldbit.u.w8 r3, [r0, #0]
+    movi r24, #0 ; form
+    movi r25, #1 ; forced
+    cmpi.w32 r3, #'s'
+    b.eq .db_emit_b
+    movi r24, #1
+    cmpi.w32 r3, #'m'
+    b.eq .db_emit_b
+    movi r24, #2
+    cmpi.w32 r3, #'l'
+    b.eq .db_emit_b
+    b .db_cond
+.db_plain:
+    mov.s r24, zr ; Short
+    mov.s r25, zr ; not forced
+.db_emit_b:
+    movi r26, #5 ; RelaxBranch
+    mov.s r27, zr ; aux=0
+    b .dot_relax_parse_tgt
+.db_cond:
+    call sh_parse_cond
+    cmpi.w64 r0, #0
+    b.ge .db_cond_ok
+    adr r0, msg_bad_cond
+    call sh_die
+.db_cond_ok:
+    mov.s r27, r0 ; cond
+    movi r26, #6  ; RelaxCond
+    mov.s r24, zr
+    mov.s r25, zr
+    cmpi.w32 r21, #3
+    b.lo .dot_relax_parse_tgt
+    movi r0, #2
+    call .dot_get_part
+    ldbit.u.w8 r3, [r0, #0]
+    movi r25, #1
+    cmpi.w32 r3, #'s'
+    b.eq .dot_relax_parse_tgt
+    movi r24, #1
+    cmpi.w32 r3, #'m'
+    b.eq .dot_relax_parse_tgt
+    movi r24, #2
+    b .dot_relax_parse_tgt
+
+.dot_call:
+    movi r26, #7
+    b .dot_cta
+.dot_tail:
+    movi r26, #8
+.dot_cta:
+    mov.s r27, zr
+    movi r24, #1 ; Medium default
+    mov.s r25, zr
+    cmpi.w32 r21, #2
+    b.lo .dot_relax_parse_tgt
+    movi r0, #1
+    call .dot_get_part
+    ldbit.u.w8 r3, [r0, #0]
+    movi r25, #1
+    cmpi.w32 r3, #'l'
+    b.ne .dot_relax_parse_tgt
+    movi r24, #2
+    b .dot_relax_parse_tgt
+
+.dot_adr:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r27, r0 ; rd
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    movi r26, #9 ; RelaxAdr
+    movi r24, #1
+    mov.s r25, zr
+    cmpi.w32 r21, #2
+    b.lo .dot_relax_parse_tgt
+    movi r0, #1
+    call .dot_get_part
+    ldbit.u.w8 r3, [r0, #0]
+    movi r25, #1
+    cmpi.w32 r3, #'l'
+    b.ne .dot_relax_parse_tgt
+    movi r24, #2
+
+.dot_relax_parse_tgt:
+    ; r26=kind, r24=form, r25=forced, r27=aux(cond/rd)
+    mov.s r0, r17
+    call sh_tok_read_sym_or_imm
+    cbz r0, .dr_imm
+    mov.s r22, r2 ; addend
+    mov.s r23, r1 ; sym_len
+    mov.s r21, r0 ; sym_cap
+    shli.w64 r25, r25, #8
+    shli.w64 r27, r27, #16
+    orr.w64.wrap r2, r24, r25
+    orr.w64.wrap r2, r2, r27
+    mov.s r0, r16
+    mov.s r1, r26
+    mov.s r3, r21
+    mov.s r4, r23
+    mov.s r5, r22
+    call sh_emit_relax_sym
+    leave #0, #12
+    ret
+.dr_imm:
+    mov.s r0, r26
+    mov.s r1, r24
+    mov.s r3, r2
+    mov.s r2, r27
+    call sh_enc_relax_word
+    mov.s r2, r0
+    addi.w32 r1, r24, #1
+    mov.s r0, r16
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dot_csel:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_cond
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r3, r0
+    mov.s r2, r26
+    mov.s r1, r25
+    mov.s r0, r24
+    call sh_enc_csel
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dot_setcc:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_cond
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #13
+    shli.w32 r24, r24, #18
+    orr.w32.wrap r2, r0, r24
+    orri.w32 r2, r2, #0x7d
+    movi r3, #0x200
+    orr.w32.wrap r2, r2, r3
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dot_capq:
+    movi r0, #1
+    call .dot_get_part
+    mov.s r24, r0
+    mov.s r25, r1
+    movi r26, #0
+    adr r2, q_off
+    call sh_streq_lit
+    cbnz r0, .dcq_go
+    movi r26, #1
+    mov.s r0, r24
+    mov.s r1, r25
+    adr r2, q_base
+    call sh_streq_lit
+    cbnz r0, .dcq_go
+    movi r26, #2
+    mov.s r0, r24
+    mov.s r1, r25
+    adr r2, q_len
+    call sh_streq_lit
+    cbnz r0, .dcq_go
+    movi r26, #3
+    mov.s r0, r24
+    mov.s r1, r25
+    adr r2, q_perms
+    call sh_streq_lit
+    cbnz r0, .dcq_go
+    movi r26, #4
+    mov.s r0, r24
+    mov.s r1, r25
+    adr r2, q_reg
+    call sh_streq_lit
+    cbnz r0, .dcq_go
+    movi r26, #5
+.dcq_go:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    shli.w32 r0, r0, #13
+    shli.w32 r24, r24, #8
+    shli.w32 r26, r26, #18
+    orr.w32.wrap r2, r0, r24
+    orr.w32.wrap r2, r2, r26
+    orri.w32 r2, r2, #0xb1 ; 1 | (0x2c << 2)
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+; Bit memory: ldbit.{u,s,ux,sx,l}.wN | stbit.wN | stbit.{x,l}.wN
+.dot_bitmem:
+    ldbit.u.w8 r3, [r22, #0]
+    mov.s r24, zr ; is_store = 0
+    cmpi.w32 r3, #'s'
+    b.ne .dbm_rt
+    movi r24, #1  ; is_store = 1
+.dbm_rt:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r25, r0 ; rt
+    mov.s r0, r17
+    call sh_tok_skip_comma
+
+    ; Width is always last dot part!
+    subi.w32 r0, r21, #1
+    call .dot_get_part
+    call sh_parse_width
+    cmpi.w64 r0, #0
+    b.ge .dbm_wok
+    adr r0, msg_bad_width
+    call sh_die
+.dbm_wok:
+    mov.s r26, r0 ; width
+
+    ; Determine mode string (default "imm" if stbit.wN with 2 parts)
+    mov.s r27, zr ; mode: 0=u/imm, 1=s, 2=ux/x, 3=sx, 4=l
+    cmpi.w32 r21, #2
+    b.eq .dbm_bracket
+    movi r0, #1
+    call .dot_get_part
+    ldbit.u.w8 r3, [r0, #0]
+    cmpi.w64 r1, #1
+    b.ne .dbm_m2
+    cmpi.w32 r3, #'s'
+    b.ne .dbm_chk_x
+    movi r27, #1
+    b .dbm_bracket
+.dbm_chk_x:
+    cmpi.w32 r3, #'x'
+    b.ne .dbm_chk_l
+    movi r27, #2
+    b .dbm_bracket
+.dbm_chk_l:
+    cmpi.w32 r3, #'l'
+    b.ne .dbm_bracket
+    movi r27, #4
+    b .dbm_bracket
+.dbm_m2:
+    movi r27, #2 ; ux
+    cmpi.w32 r3, #'u'
+    b.eq .dbm_bracket
+    movi r27, #3 ; sx
+
+.dbm_bracket:
+    mov.s r0, r17
+    movi r1, #'['
+    call sh_expect_char
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r22, r0 ; base
+
+    ; Indexed?
+    cmpi.w32 r27, #2
+    b.eq .dbm_indexed
+    cmpi.w32 r27, #3
+    b.eq .dbm_indexed
+
+    ; Immediate offset (optional)
+    mov.s r23, zr
+    mov.s r0, r17
+    movi r1, #','
+    call sh_try_char
+    cbz r0, .dbm_imm_close
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r23, r0
+.dbm_imm_close:
+    mov.s r0, r17
+    movi r1, #']'
+    call sh_expect_char
+    cmpi.w32 r27, #4
+    b.eq .dbm_long
+    movi r0, #0x20
+    cbz r24, .dbm_chk_s
+    movi r0, #0x22
+    b .dbm_enc_imm
+.dbm_chk_s:
+    cbz r27, .dbm_enc_imm
+    movi r0, #0x21
+.dbm_enc_imm:
+    mov.s r1, r25
+    mov.s r2, r22
+    mov.s r3, r26
+    mov.s r4, r23
+    call sh_enc_mem_imm
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+.dbm_long:
+    movi r0, #0x06
+    cbz r24, .dbm_long_go
+    movi r0, #0x07
+.dbm_long_go:
+    mov.s r1, r25
+    mov.s r2, r22
+    mov.s r3, r26
+    mov.s r4, r23
+    call sh_enc_mem_long
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #3
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dbm_indexed:
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r23, r0 ; idx
+    mov.s r21, zr ; scale = 0
+    mov.s r0, r17
+    movi r1, #','
+    call sh_try_char
+    cbz r0, .dbmx_close
+    ; consume `<<`
+    mov.s r0, r17
+    movi r1, #'<'
+    call sh_expect_char
+    mov.s r0, r17
+    movi r1, #'<'
+    call sh_expect_char
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r21, r0
+.dbmx_close:
+    mov.s r0, r17
+    movi r1, #']'
+    call sh_expect_char
+    movi r0, #0x23
+    cbnz r24, .dbmx_st
+    cmpi.w32 r27, #3
+    b.ne .dbmx_go
+    movi r0, #0x24
+    b .dbmx_go
+.dbmx_st:
+    movi r0, #0x25
+.dbmx_go:
+    mov.s r1, r25
+    mov.s r2, r22
+    mov.s r3, r23
+    mov.s r4, r26
+    mov.s r5, r21
+    call sh_enc_mem_idx
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+; Width-typed ALU / immALU / shifti / bitfield / cmp / bitop
+.dot_width_alu:
+    ; Check 3-reg ALU op0
+    movi r24, #0 ; op6
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_add
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #1
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_sub
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #2
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_adc
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #3
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_sbc
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #4
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_mul
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #5
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_udiv
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #6
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_sdiv
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #7
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_urem
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #8
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_srem
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #9
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_and
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #10
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_orr
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #11
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_eor
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #12
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_shl
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #13
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_shr
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #14
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_sar
+    call sh_streq_lit
+    cbnz r0, .dwa_alu3
+    movi r24, #15
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_rol
+    call sh_streq_lit
+    cbnz r0, .dwa_rol
+    movi r24, #15
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_ror
+    call sh_streq_lit
+    cbnz r0, .dwa_ror
+
+    ; Immediate ALU (0x10..0x15)
+    movi r24, #0x10
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_addi
+    call sh_streq_lit
+    cbnz r0, .dwa_alui
+    movi r24, #0x11
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_subi
+    call sh_streq_lit
+    cbnz r0, .dwa_alui
+    movi r24, #0x12
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_andi
+    call sh_streq_lit
+    cbnz r0, .dwa_alui
+    movi r24, #0x13
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_orri
+    call sh_streq_lit
+    cbnz r0, .dwa_alui
+    movi r24, #0x14
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_eori
+    call sh_streq_lit
+    cbnz r0, .dwa_alui
+    movi r24, #0x15
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_cmpi
+    call sh_streq_lit
+    cbnz r0, .dwa_cmpi
+
+    ; Immediate shifts
+    movi r24, #0
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_shli
+    call sh_streq_lit
+    cbnz r0, .dwa_shifti
+    movi r24, #1
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_shri
+    call sh_streq_lit
+    cbnz r0, .dwa_shifti
+    movi r24, #2
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_sari
+    call sh_streq_lit
+    cbnz r0, .dwa_shifti
+
+    ; Bitfields
+    movi r24, #0x1c
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_bextu
+    call sh_streq_lit
+    cbnz r0, .dwa_bf
+    movi r24, #0x1d
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_bexts
+    call sh_streq_lit
+    cbnz r0, .dwa_bf
+    movi r24, #0x1e
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_bins
+    call sh_streq_lit
+    cbnz r0, .dwa_bf
+
+    ; Compare: cmp, tst, cmn
+    movi r24, #0
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_cmp
+    call sh_streq_lit
+    cbnz r0, .dwa_cmp
+    movi r24, #1
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_tst
+    call sh_streq_lit
+    cbnz r0, .dwa_cmp
+    movi r24, #2
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, a_cmn
+    call sh_streq_lit
+    cbnz r0, .dwa_cmp
+
+    ; Unary bitops
+    b .dwa_unary
+
+.dwa_rol:
+    mov.s r25, zr
+    b .dwa_rot_go
+.dwa_ror:
+    movi r25, #1
+.dwa_rot_go:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r26, r0
+    b .dwa_alu3_regs
+
+.dwa_alu3:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r26, r0
+    mov.s r25, zr ; variant = Wrap
+    cmpi.w32 r21, #3
+    b.lo .dwa_alu3_regs
+    movi r0, #2
+    call .dot_get_part
+    call sh_parse_variant
+    mov.s r25, r0
+.dwa_alu3_regs:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r27, r0 ; rd
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r22, r0 ; ra
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r3, r0  ; rb
+    mov.s r0, r24
+    mov.s r1, r27
+    mov.s r2, r22
+    mov.s r4, r26
+    mov.s r5, r25
+    call sh_enc_alu
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dwa_alui:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r27, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r4, r0
+    mov.s r0, r24
+    mov.s r1, r26
+    mov.s r2, r27
+    mov.s r3, r25
+    call sh_enc_alui
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dwa_cmpi:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r4, r0
+    movi r0, #0x15
+    movi r1, #31
+    mov.s r2, r26
+    mov.s r3, r25
+    call sh_enc_alui
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dwa_shifti:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r27, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r4, r0
+    mov.s r0, r24
+    mov.s r1, r26
+    mov.s r2, r27
+    mov.s r3, r25
+    call sh_enc_shifti
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dwa_bf:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r27, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r3, r0
+    mov.s r4, r25
+    mov.s r0, r24
+    mov.s r1, r26
+    mov.s r2, r27
+    call sh_enc_bitfield
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dwa_cmp:
+    movi r0, #1
+    call .dot_get_part
+    call sh_parse_width
+    mov.s r25, r0
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r2, r0
+    mov.s r1, r26
+    mov.s r0, r24
+    mov.s r3, r25
+    call sh_enc_cmp
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.dwa_unary:
+    ; Last part is width; check prefix
+    subi.w32 r0, r21, #1
+    call .dot_get_part
+    call sh_parse_width
+    cmpi.w64 r0, #0
+    b.ge .dwu_wok
+    adr r0, msg_bad_mnem
+    call sh_die
+.dwu_wok:
+    mov.s r25, r0 ; width
+    movi r24, #0 ; Not
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_not
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #1 ; NegWrap
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_neg
+    call sh_streq_lit
+    cbnz r0, .dwu_chk_neg
+    movi r24, #4
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_clz
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #5
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_ctz
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #6
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_popcnt
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #7
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_bitrev
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #8
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_bswap
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #9
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_zext
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    movi r24, #10
+    mov.s r0, r22
+    mov.s r1, r23
+    adr r2, u_sext
+    call sh_streq_lit
+    cbnz r0, .dwu_go
+    adr r0, msg_bad_mnem
+    call sh_die
+.dwu_chk_neg:
+    cmpi.w32 r21, #3
+    b.lo .dwu_go
+    movi r0, #1
+    call .dot_get_part
+    mov.s r26, r0
+    mov.s r27, r1
+    adr r2, u_sats
+    call sh_streq_lit
+    cbnz r0, .dwu_ns
+    mov.s r0, r26
+    mov.s r1, r27
+    adr r2, u_traps
+    call sh_streq_lit
+    cbnz r0, .dwu_nt
+    b .dwu_go
+.dwu_ns:
+    movi r24, #2
+    b .dwu_go
+.dwu_nt:
+    movi r24, #3
+.dwu_go:
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r26, r0
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_reg
+    mov.s r2, r0
+    mov.s r1, r26
+    mov.s r0, r24
+    mov.s r3, r25
+    call sh_enc_bitop
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #2
+    call sh_emit_fixed
+    leave #0, #12
+    ret
+
+.rodata
+exact_mnem_tbl: .u64 0
+m_nop:      .asciz "nop"
+m_ret:      .asciz "ret"
+m_halt:     .asciz "halt"
+m_mov:      .asciz "mov"
+m_mov_s:    .asciz "mov.s"
+m_ldi_s:    .asciz "ldi.s"
+m_add_s:    .asciz "add.s"
+m_sub_s:    .asciz "sub.s"
+m_addi_s:   .asciz "addi.s"
+m_cmp_s:    .asciz "cmp.s"
+m_and_s:    .asciz "and.s"
+m_orr_s:    .asciz "orr.s"
+m_eor_s:    .asciz "eor.s"
+m_push_s:   .asciz "push.s"
+m_pop_s:    .asciz "pop.s"
+m_movi:     .asciz "movi"
+m_movz:     .asciz "movz"
+m_movk:     .asciz "movk"
+m_movi32:   .asciz "movi32"
+m_movi32_s: .asciz "movi32.s"
+m_movi48:   .asciz "movi48"
+m_enter:    .asciz "enter"
+m_leave:    .asciz "leave"
+m_hostcall: .asciz "hostcall"
+m_trap:     .asciz "trap"
+m_trap_s:   .asciz "trap.s"
+m_cbz:      .asciz "cbz"
+m_cbnz:     .asciz "cbnz"
+m_callr:    .asciz "callr"
+m_br:       .asciz "br"
+m_rdflags:  .asciz "rdflags"
+m_wrflags:  .asciz "wrflags"
+m_cap_off:  .asciz "cap.off"
+m_cap_offi: .asciz "cap.offi"
+m_cap_slice: .asciz "cap.slice"
+m_cap_perms: .asciz "cap.perms"
+m_stack_alloc: .asciz "stack.alloc"
+m_heap_alloc:  .asciz "heap.alloc"
+m_heap_free:   .asciz "heap.free"
+m_ldcap:    .asciz "ldcap"
+m_stcap:    .asciz "stcap"
+m_bs_copy:  .asciz "bitslice.copy"
+m_capmode:  .asciz "capmode"
+s_unchecked: .asciz "unchecked"
+
+p_b:     .asciz "b"
+p_call:  .asciz "call"
+p_tail:  .asciz "tail"
+p_adr:   .asciz "adr"
+p_csel:  .asciz "csel"
+p_setcc: .asciz "setcc"
+p_cap:   .asciz "cap"
+p_ldbit: .asciz "ldbit"
+p_stbit: .asciz "stbit"
+
+q_off:   .asciz "offset"
+q_base:  .asciz "base"
+q_len:   .asciz "len"
+q_perms: .asciz "perms"
+q_reg:   .asciz "region"
+
+a_add:   .asciz "add"
+a_sub:   .asciz "sub"
+a_adc:   .asciz "adc"
+a_sbc:   .asciz "sbc"
+a_mul:   .asciz "mul"
+a_udiv:  .asciz "udiv"
+a_sdiv:  .asciz "sdiv"
+a_urem:  .asciz "urem"
+a_srem:  .asciz "srem"
+a_and:   .asciz "and"
+a_orr:   .asciz "orr"
+a_eor:   .asciz "eor"
+a_shl:   .asciz "shl"
+a_shr:   .asciz "shr"
+a_sar:   .asciz "sar"
+a_rol:   .asciz "rol"
+a_ror:   .asciz "ror"
+
+a_addi:  .asciz "addi"
+a_subi:  .asciz "subi"
+a_andi:  .asciz "andi"
+a_orri:  .asciz "orri"
+a_eori:  .asciz "eori"
+a_cmpi:  .asciz "cmpi"
+a_shli:  .asciz "shli"
+a_shri:  .asciz "shri"
+a_sari:  .asciz "sari"
+a_bextu: .asciz "bextu"
+a_bexts: .asciz "bexts"
+a_bins:  .asciz "bins"
+a_cmp:   .asciz "cmp"
+a_tst:   .asciz "tst"
+a_cmn:   .asciz "cmn"
+
+u_not:    .asciz "not"
+u_neg:    .asciz "neg"
+u_clz:    .asciz "clz"
+u_ctz:    .asciz "ctz"
+u_popcnt: .asciz "popcnt"
+u_bitrev: .asciz "bitrev"
+u_bswap:  .asciz "bswap"
+u_zext:   .asciz "zext"
+u_sext:   .asciz "sext"
+u_sats:   .asciz "sats"
+u_traps:  .asciz "traps"
+
+msg_bad_syntax: .asciz "syntax error in instruction\n"
+msg_bad_cond:   .asciz "unknown condition code\n"
+msg_bad_width:  .asciz "invalid bit width\n"
+msg_bad_mnem:   .asciz "unknown mnemonic\n"

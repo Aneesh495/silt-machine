@@ -1,0 +1,1067 @@
+; Self-hosting Silt assembly line scanner, label handler, directives, and bit-packed data emitter.
+
+.global sh_parse_module
+.global sh_mod_get_cap
+.global sh_mod_set_cap
+.global sh_mod_push_text
+.global sh_tok_skip_comma
+.global sh_tok_read_ident
+.global sh_tok_read_reg
+.global sh_tok_read_imm
+.global sh_tok_read_sym_or_imm
+
+.extern sh_buf_new
+.extern sh_buf_push_u8
+.extern sh_buf_push_u16
+.extern sh_buf_push_u32
+.extern sh_buf_push_u64
+.extern sh_buf_push_bytes
+.extern sh_buf_data
+.extern sh_buf_len
+.extern sh_vec_new
+.extern sh_vec_len
+.extern sh_vec_push_slot
+.extern sh_vec_get_slot
+.extern sh_skip_ws
+.extern sh_is_ident_char
+.extern sh_strdup
+.extern sh_streq
+.extern sh_streq_lit
+.extern sh_parse_int
+.extern sh_parse_reg
+.extern sh_parse_instruction
+.extern sh_die
+
+.text
+
+; sh_mod_get_cap(r0 = base_cap, r1 = bit_off) -> r0 = BitCap
+sh_mod_get_cap:
+    cap.off r2, r0, r1
+    ldcap r0, [r2, #0]
+    ret
+
+; sh_mod_set_cap(r0 = base_cap, r1 = bit_off, r2 = val_cap)
+sh_mod_set_cap:
+    cap.off r3, r0, r1
+    stcap r2, [r3, #0]
+    ret
+
+; sh_mod_push_text(r0 = mod_cap) -> r0 = 64B TextItem slot
+sh_mod_push_text:
+    enter #0, #1
+    ldcap r0, [r0, #0]
+    call sh_vec_push_slot
+    leave #0, #1
+    ret
+
+; Cursor struct (24 bytes = 192 bits):
+;   +0  cap (line_cap)
+;   +64 len (u64)
+;   +128 pos (u64)
+
+sh_cur_skip_ws:
+    enter #0, #1
+    mov.s r16, r0
+    ldcap r0, [r16, #0]
+    ldbit.u.w64 r1, [r16, #64]
+    ldbit.l.w64 r2, [r16, #128]
+    call sh_skip_ws
+    stbit.l.w64 r0, [r16, #128]
+    leave #0, #1
+    ret
+
+sh_cur_at_eol:
+    ldbit.u.w64 r1, [r0, #64]
+    ldbit.l.w64 r2, [r0, #128]
+    cmp.w64 r2, r1
+    b.hs .cae_yes
+    mov.s r0, zr
+    ret
+.cae_yes:
+    movi r0, #1
+    ret
+
+; sh_tok_skip_comma(r0 = cur)
+sh_tok_skip_comma:
+    enter #0, #1
+    mov.s r16, r0
+    call sh_cur_skip_ws
+    ldcap r1, [r16, #0]
+    ldbit.u.w64 r2, [r16, #64]
+    ldbit.l.w64 r3, [r16, #128]
+    cmp.w64 r3, r2
+    b.hs .sc_err
+    ldbit.ux.w8 r4, [r1, r3, <<#3]
+    cmpi.w32 r4, #','
+    b.ne .sc_err
+    addi.w64 r3, r3, #1
+    stbit.l.w64 r3, [r16, #128]
+    leave #0, #1
+    ret
+.sc_err:
+    adr r0, msg_exp_comma
+    call sh_die
+
+; sh_tok_read_ident(r0 = cur) -> r0 = heap cap (null-term), r1 = len
+sh_tok_read_ident:
+    enter #0, #5
+    mov.s r16, r0
+    call sh_cur_skip_ws
+    ldcap r17, [r16, #0]
+    ldbit.u.w64 r18, [r16, #64]
+    ldbit.l.w64 r19, [r16, #128]
+    mov.s r20, r19 ; start
+.tri_loop:
+    cmp.w64 r19, r18
+    b.hs .tri_done
+    ldbit.ux.w8 r0, [r17, r19, <<#3]
+    call sh_is_ident_char
+    cbz r0, .tri_done
+    addi.w64 r19, r19, #1
+    b .tri_loop
+.tri_done:
+    sub.w64.wrap r2, r19, r20
+    cbnz r2, .tri_ok
+    adr r0, msg_exp_ident
+    call sh_die
+.tri_ok:
+    stbit.l.w64 r19, [r16, #128]
+    mov.s r19, r2
+    mov.s r0, r17
+    mov.s r1, r20
+    call sh_strdup
+    mov.s r1, r19
+    leave #0, #5
+    ret
+
+; sh_tok_read_reg(r0 = cur) -> r0 = reg (0..31)
+sh_tok_read_reg:
+    enter #0, #1
+    call sh_tok_read_ident
+    call sh_parse_reg
+    cmpi.w64 r0, #0
+    b.ge .trr_ok
+    adr r0, msg_exp_reg
+    call sh_die
+.trr_ok:
+    leave #0, #1
+    ret
+
+; sh_tok_read_imm(r0 = cur) -> r0 = i64 val
+sh_tok_read_imm:
+    enter #0, #4
+    mov.s r16, r0
+    call sh_cur_skip_ws
+    ldcap r17, [r16, #0]
+    ldbit.u.w64 r18, [r16, #64]
+    ldbit.l.w64 r19, [r16, #128]
+    cmp.w64 r19, r18
+    b.hs .tim_err
+    ldbit.ux.w8 r3, [r17, r19, <<#3]
+    cmpi.w32 r3, #'#'
+    b.ne .tim_parse
+    addi.w64 r19, r19, #1
+.tim_parse:
+    mov.s r0, r17
+    mov.s r1, r18
+    mov.s r2, r19
+    call sh_parse_int
+    cbz r0, .tim_err
+    stbit.l.w64 r2, [r16, #128]
+    mov.s r0, r1
+    leave #0, #4
+    ret
+.tim_err:
+    adr r0, msg_exp_imm
+    call sh_die
+
+; sh_tok_read_sym_or_imm(r0 = cur) -> r0 = sym_cap (0 if imm), r1 = sym_len, r2 = imm_or_addend
+sh_tok_read_sym_or_imm:
+    enter #0, #6
+    mov.s r16, r0
+    call sh_cur_skip_ws
+    ldcap r17, [r16, #0]
+    ldbit.u.w64 r18, [r16, #64]
+    ldbit.l.w64 r19, [r16, #128]
+    cmp.w64 r19, r18
+    b.hs .tsoi_err
+    ldbit.ux.w8 r3, [r17, r19, <<#3]
+    ; If '#', '-', ''', or digit -> immediate!
+    cmpi.w32 r3, #'#'
+    b.eq .tsoi_imm
+    cmpi.w32 r3, #'-'
+    b.eq .tsoi_imm
+    cmpi.w32 r3, #'\''
+    b.eq .tsoi_imm
+    cmpi.w32 r3, #'0'
+    b.lo .tsoi_sym
+    cmpi.w32 r3, #'9'
+    b.ls .tsoi_imm
+.tsoi_sym:
+    mov.s r0, r16
+    call sh_tok_read_ident
+    mov.s r20, r0 ; sym_cap
+    mov.s r21, r1 ; sym_len
+    mov.s r0, r16
+    call sh_cur_skip_ws
+    ldbit.l.w64 r19, [r16, #128]
+    mov.s r2, zr ; addend = 0
+    cmp.w64 r19, r18
+    b.hs .tsoi_sym_done
+    ldbit.ux.w8 r3, [r17, r19, <<#3]
+    cmpi.w32 r3, #'+'
+    b.eq .tsoi_plus
+    cmpi.w32 r3, #'-'
+    b.eq .tsoi_minus
+    b .tsoi_sym_done
+.tsoi_plus:
+    addi.w64 r19, r19, #1
+    stbit.l.w64 r19, [r16, #128]
+    mov.s r0, r16
+    call sh_tok_read_imm
+    mov.s r2, r0
+    b .tsoi_sym_done
+.tsoi_minus:
+    addi.w64 r19, r19, #1
+    stbit.l.w64 r19, [r16, #128]
+    mov.s r0, r16
+    call sh_tok_read_imm
+    neg.wrap.w64 r2, r0
+.tsoi_sym_done:
+    mov.s r0, r20
+    mov.s r1, r21
+    leave #0, #6
+    ret
+.tsoi_imm:
+    mov.s r0, r16
+    call sh_tok_read_imm
+    mov.s r2, r0
+    mov.s r0, zr
+    mov.s r1, zr
+    leave #0, #6
+    ret
+.tsoi_err:
+    adr r0, msg_exp_tgt
+    call sh_die
+
+; Bit-packer push into data ByteBuf (r0=buf_cap, r1=bit_pos_cap, r2=width, r3=val)
+sh_pack_data_bits:
+    enter #0, #6
+    mov.s r16, r0 ; buf_cap
+    mov.s r17, r1 ; bit_pos_cap
+    mov.s r18, r2 ; width
+    mov.s r19, r3 ; val
+    ldbit.u.w64 r20, [r17, #0] ; bit_pos
+    mov.s r21, zr ; b = 0
+.pdb_loop:
+    cmp.w64 r21, r18
+    b.hs .pdb_done
+    shri.w64 r4, r20, #3 ; byte_idx
+    mov.s r0, r16
+    call sh_buf_len
+    cmp.w64 r4, r0
+    b.lo .pdb_has_byte
+    mov.s r0, r16
+    mov.s r1, zr
+    call sh_buf_push_u8
+    b .pdb_loop ; re-check until byte_idx < len
+.pdb_has_byte:
+    shr.w64.wrap r5, r19, r21
+    andi.w64 r5, r5, #1
+    cbz r5, .pdb_next
+    mov.s r0, r16
+    call sh_buf_data
+    ldbit.ux.w8 r6, [r0, r4, <<#3]
+    andi.w64 r7, r20, #7
+    movi r8, #1
+    shl.w32.wrap r8, r8, r7
+    orr.w32.wrap r6, r6, r8
+    stbit.x.w8 r6, [r0, r4, <<#3]
+.pdb_next:
+    addi.w64 r20, r20, #1
+    addi.w64 r21, r21, #1
+    b .pdb_loop
+.pdb_done:
+    stbit.w64 r20, [r17, #0]
+    leave #0, #6
+    ret
+
+; Align bit_pos to byte boundary in data buf if needed
+sh_align_data_bits:
+    enter #0, #4
+    mov.s r16, r0 ; buf_cap
+    mov.s r17, r1 ; bit_pos_cap
+    mov.s r18, r2 ; align_bits
+    cmpi.w64 r18, #1
+    b.ls .adb_done
+    ldbit.u.w64 r19, [r17, #0]
+    urem.w64.wrap r3, r19, r18
+    cbz r3, .adb_done
+    sub.w64.wrap r4, r18, r3
+    add.w64.wrap r19, r19, r4
+    stbit.w64 r19, [r17, #0]
+    addi.w64 r4, r19, #7
+    shri.w64 r4, r4, #3 ; byte_len
+.adb_pad:
+    mov.s r0, r16
+    call sh_buf_len
+    cmp.w64 r0, r4
+    b.hs .adb_done
+    mov.s r0, r16
+    mov.s r1, zr
+    call sh_buf_push_u8
+    b .adb_pad
+.adb_done:
+    leave #0, #4
+    ret
+
+; Flush active bit_pos (sync to byte length)
+sh_sync_data_bitpos:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    call sh_buf_len
+    shli.w64 r0, r0, #3
+    stbit.w64 r0, [r17, #0]
+    leave #0, #2
+    ret
+
+; sh_parse_module(r0 = exp_cap, r1 = exp_len, r2 = mod_id, r3 = fname_cap, r4 = fname_len) -> r0 = ModIr cap
+sh_parse_module:
+    enter #0, #12
+    mov.s r16, r0 ; exp_cap
+    mov.s r17, r1 ; exp_len
+    mov.s r18, r2 ; mod_id
+
+    ; Allocate ModIr (1024 bits = 128 bytes)
+    movi r0, #1024
+    heap.alloc r19, r0
+
+    movi r0, #64
+    call sh_vec_new
+    stcap r0, [r19, #0] ; text_items
+
+    movi r0, #512
+    call sh_buf_new
+    stcap r0, [r19, #64] ; rodata_buf
+
+    movi r0, #512
+    call sh_buf_new
+    mov.s r2, r0
+    mov.s r0, r19
+    movi r1, #128
+    call sh_mod_set_cap ; data_buf
+
+    movi r0, #48
+    call sh_vec_new
+    mov.s r2, r0
+    mov.s r0, r19
+    movi r1, #192
+    call sh_mod_set_cap ; syms
+
+    movi r0, #48
+    call sh_vec_new
+    mov.s r2, r0
+    mov.s r0, r19
+    movi r1, #256
+    call sh_mod_set_cap ; relocs
+
+    movi r0, #16
+    call sh_vec_new
+    mov.s r2, r0
+    mov.s r0, r19
+    movi r1, #384
+    call sh_mod_set_cap ; globals
+
+    movi r0, #16
+    call sh_vec_new
+    mov.s r2, r0
+    mov.s r0, r19
+    movi r1, #448
+    call sh_mod_set_cap ; externs
+
+    ; Initialize ro_bit_pos and rw_bit_pos stack slots or fields inside ModIr (+704, +768)
+    mov.s r20, zr ; pos in exp_cap
+    movi r0, #192
+    stack.alloc r21, r0 ; Cursor struct
+
+.pm_line_loop:
+    cmp.w64 r20, r17
+    b.hs .pm_done
+    mov.s r22, r20
+.pm_eol:
+    cmp.w64 r22, r17
+    b.hs .pm_got_eol
+    ldbit.ux.w8 r2, [r16, r22, <<#3]
+    cmpi.w32 r2, #'\n'
+    b.eq .pm_got_eol
+    addi.w64 r22, r22, #1
+    b .pm_eol
+.pm_got_eol:
+    sub.w64.wrap r23, r22, r20 ; line_len
+    shli.w64 r4, r20, #3
+    cap.off r24, r16, r4       ; line_cap
+
+    stcap r24, [r21, #0]
+    stbit.w64 r23, [r21, #64]
+    mov.s r0, zr
+    stbit.l.w64 r0, [r21, #128]
+
+.pm_lbl_loop:
+    mov.s r0, r21
+    call sh_cur_skip_ws
+    mov.s r0, r21
+    call sh_cur_at_eol
+    cbnz r0, .pm_next_line
+
+    ; Check for `ident:`
+    ldcap r1, [r21, #0]
+    ldbit.u.w64 r2, [r21, #64]
+    ldbit.l.w64 r3, [r21, #128]
+    mov.s r25, r3 ; saved pos
+.pm_scan_lbl:
+    cmp.w64 r3, r2
+    b.hs .pm_not_lbl
+    ldbit.ux.w8 r0, [r1, r3, <<#3]
+    cmpi.w32 r0, #':'
+    b.eq .pm_is_lbl
+    ; Check if valid ident char
+    mov.s r26, r2
+    mov.s r27, r3
+    call sh_is_ident_char
+    mov.s r2, r26
+    mov.s r3, r27
+    ldcap r1, [r21, #0]
+    cbz r0, .pm_not_lbl
+    addi.w64 r3, r3, #1
+    b .pm_scan_lbl
+
+.pm_is_lbl:
+    sub.w64.wrap r26, r3, r25 ; lbl_len
+    addi.w64 r3, r3, #1
+    stbit.l.w64 r3, [r21, #128]
+    mov.s r0, r1
+    mov.s r1, r25
+    mov.s r2, r26
+    call sh_strdup
+    mov.s r27, r0 ; lbl_cap
+
+    ldbit.l.w64 r4, [r19, #640] ; cur_sec
+    cbnz r4, .pm_lbl_nontext
+    ; Text label -> push TextItem (kind=0)
+    mov.s r0, r19
+    call sh_mod_push_text
+    mov.s r1, zr
+    stbit.w64 r1, [r0, #0]
+    movi r1, #256
+    mov.s r2, r27
+    call sh_mod_set_cap
+    stbit.l.w64 r26, [r0, #320]
+    b .pm_lbl_loop
+
+.pm_lbl_nontext:
+    ; Push data/rodata/bss symbol into syms
+    mov.s r0, r19
+    movi r1, #192
+    call sh_mod_get_cap
+    call sh_vec_push_slot
+    mov.s r25, r0
+    stcap r27, [r25, #0]
+    stbit.w64 r26, [r25, #64]
+    ldbit.l.w64 r4, [r19, #640]
+    stbit.l.w64 r4, [r25, #128] ; section
+    cmpi.w32 r4, #1
+    b.eq .pm_lbl_ro
+    cmpi.w32 r4, #2
+    b.eq .pm_lbl_rw
+    ; Bss
+    ldbit.l.w64 r5, [r19, #512]
+    b .pm_lbl_setoff
+.pm_lbl_ro:
+    movi r0, #704
+    cap.off r1, r19, r0
+    ldbit.u.w64 r5, [r1, #0]
+    addi.w64 r5, r5, #7
+    shri.w64 r5, r5, #3
+    b .pm_lbl_setoff
+.pm_lbl_rw:
+    movi r0, #768
+    cap.off r1, r19, r0
+    ldbit.u.w64 r5, [r1, #0]
+    addi.w64 r5, r5, #7
+    shri.w64 r5, r5, #3
+.pm_lbl_setoff:
+    stbit.l.w64 r5, [r25, #192]
+    stbit.l.w64 r18, [r25, #320]
+    b .pm_lbl_loop
+
+.pm_not_lbl:
+    ; Check '@' (`@bits`)
+    ldcap r1, [r21, #0]
+    ldbit.l.w64 r3, [r21, #128]
+    ldbit.ux.w8 r4, [r1, r3, <<#3]
+    cmpi.w32 r4, #'@'
+    b.eq .pm_atbits
+
+    ; Read directive or mnemonic
+    mov.s r0, r21
+    call sh_tok_read_ident
+    mov.s r25, r0 ; head_cap
+    mov.s r26, r1 ; head_len
+    ldbit.u.w8 r4, [r25, #0]
+    cmpi.w32 r4, #'.'
+    b.eq .pm_directive
+
+    ; Instruction in .text
+    ldbit.l.w64 r4, [r19, #640]
+    cbz r4, .pm_instr_ok
+    adr r0, msg_inst_text
+    call sh_die
+.pm_instr_ok:
+    mov.s r0, r19
+    mov.s r1, r21
+    mov.s r2, r25
+    mov.s r3, r26
+    call sh_parse_instruction
+    b .pm_next_line
+
+.pm_atbits:
+    mov.s r0, r19
+    mov.s r1, r21
+    call sh_parse_atbits_wrap
+    b .pm_next_line
+
+.pm_directive:
+    mov.s r0, r19
+    mov.s r1, r21
+    mov.s r2, r25
+    mov.s r3, r26
+    call sh_parse_directive
+
+.pm_next_line:
+    addi.w64 r20, r22, #1
+    b .pm_line_loop
+
+.pm_done:
+    ; Finalize symbols with .global bindings and text labels (done during relaxation in relax.silt)
+    mov.s r0, r19
+    leave #0, #12
+    ret
+
+; Wrapper calling @bits parser in parser_instr.silt
+sh_parse_atbits_wrap:
+    b sh_parse_atbits
+
+; sh_parse_directive(r0 = mod, r1 = cur, r2 = dir_cap, r3 = dir_len)
+sh_parse_directive:
+    enter #0, #9
+    mov.s r16, r0 ; mod
+    mov.s r17, r1 ; cur
+    mov.s r18, r2 ; dir_cap
+    mov.s r19, r3 ; dir_len
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_text
+    call sh_streq_lit
+    cbnz r0, .dir_text
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_rodata
+    call sh_streq_lit
+    cbnz r0, .dir_rodata
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_data
+    call sh_streq_lit
+    cbnz r0, .dir_data
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_bss
+    call sh_streq_lit
+    cbnz r0, .dir_bss
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_global
+    call sh_streq_lit
+    cbnz r0, .dir_global
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_globl
+    call sh_streq_lit
+    cbnz r0, .dir_global
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_extern
+    call sh_streq_lit
+    cbnz r0, .dir_extern
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_local
+    call sh_streq_lit
+    cbnz r0, .dir_ret
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_capmode
+    call sh_streq_lit
+    cbnz r0, .dir_capmode
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_bits
+    call sh_streq_lit
+    cbnz r0, .dir_bits
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_alignbits
+    call sh_streq_lit
+    cbnz r0, .dir_alignbits
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_u8
+    call sh_streq_lit
+    cbnz r0, .dir_u8
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_bytes
+    call sh_streq_lit
+    cbnz r0, .dir_u8
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_u16
+    call sh_streq_lit
+    cbnz r0, .dir_u16
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_u32
+    call sh_streq_lit
+    cbnz r0, .dir_u32
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_u64
+    call sh_streq_lit
+    cbnz r0, .dir_u64
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_ascii
+    call sh_streq_lit
+    cbnz r0, .dir_ascii
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_asciz
+    call sh_streq_lit
+    cbnz r0, .dir_asciz
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_zero
+    call sh_streq_lit
+    cbnz r0, .dir_zero
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_space
+    call sh_streq_lit
+    cbnz r0, .dir_zero
+
+    mov.s r0, r18
+    mov.s r1, r19
+    adr r2, d_align
+    call sh_streq_lit
+    cbnz r0, .dir_align
+
+    adr r0, msg_unk_dir
+    call sh_die
+
+.dir_text:
+    mov.s r0, zr
+    stbit.l.w64 r0, [r16, #640]
+    leave #0, #9
+    ret
+.dir_rodata:
+    movi r0, #1
+    stbit.l.w64 r0, [r16, #640]
+    leave #0, #9
+    ret
+.dir_data:
+    movi r0, #2
+    stbit.l.w64 r0, [r16, #640]
+    leave #0, #9
+    ret
+.dir_bss:
+    movi r0, #3
+    stbit.l.w64 r0, [r16, #640]
+    leave #0, #9
+    ret
+
+.dir_global:
+    mov.s r0, r17
+    call sh_tok_read_ident
+    mov.s r20, r0
+    mov.s r21, r1
+    mov.s r0, r16
+    movi r1, #384
+    call sh_mod_get_cap
+    call sh_vec_push_slot
+    stcap r20, [r0, #0]
+    stbit.w64 r21, [r0, #64]
+    mov.s r0, r17
+    call sh_cur_skip_ws
+    mov.s r0, r17
+    call sh_cur_at_eol
+    cbnz r0, .dir_ret
+    ldcap r1, [r17, #0]
+    ldbit.l.w64 r2, [r17, #128]
+    ldbit.ux.w8 r3, [r1, r2, <<#3]
+    cmpi.w32 r3, #','
+    b.ne .dir_ret
+    addi.w64 r2, r2, #1
+    stbit.l.w64 r2, [r17, #128]
+    b .dir_global
+
+.dir_extern:
+    mov.s r0, r17
+    call sh_tok_read_ident
+    mov.s r20, r0
+    mov.s r21, r1
+    mov.s r0, r16
+    movi r1, #448
+    call sh_mod_get_cap
+    call sh_vec_push_slot
+    stcap r20, [r0, #0]
+    stbit.w64 r21, [r0, #64]
+    mov.s r0, r17
+    call sh_cur_skip_ws
+    mov.s r0, r17
+    call sh_cur_at_eol
+    cbnz r0, .dir_ret
+    ldcap r1, [r17, #0]
+    ldbit.l.w64 r2, [r17, #128]
+    ldbit.ux.w8 r3, [r1, r2, <<#3]
+    cmpi.w32 r3, #','
+    b.ne .dir_ret
+    addi.w64 r2, r2, #1
+    stbit.l.w64 r2, [r17, #128]
+    b .dir_extern
+
+.dir_capmode:
+    mov.s r0, r17
+    call sh_tok_read_ident
+    adr r2, kw_unchecked
+    call sh_streq_lit
+    cbz r0, .dir_ret
+    movi r0, #1
+    stbit.l.w64 r0, [r16, #576]
+    leave #0, #9
+    ret
+
+; Helper: get active data ByteBuf & bitpos cap -> r0=buf, r1=bitpos_cap
+.get_data_buf_and_bp:
+    ldbit.l.w64 r2, [r16, #640]
+    cmpi.w32 r2, #1
+    b.eq .gdb_ro
+    movi r1, #128
+    cap.off r0, r16, r1
+    ldcap r0, [r0, #0]
+    movi r2, #768
+    cap.off r1, r16, r2
+    ret
+.gdb_ro:
+    ldcap r0, [r16, #64]
+    movi r2, #704
+    cap.off r1, r16, r2
+    ret
+
+.dir_bits:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r20, r0 ; width
+    mov.s r0, r17
+    call sh_tok_skip_comma
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r21, r0 ; val
+    call .get_data_buf_and_bp
+    mov.s r2, r20
+    mov.s r3, r21
+    call sh_pack_data_bits
+    leave #0, #9
+    ret
+
+.dir_alignbits:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r20, r0
+    call .get_data_buf_and_bp
+    mov.s r2, r20
+    call sh_align_data_bits
+    leave #0, #9
+    ret
+
+.dir_u8:
+    movi r20, #1
+    b .dir_int_list
+.dir_u16:
+    movi r20, #2
+    b .dir_int_list
+.dir_u32:
+    movi r20, #4
+    b .dir_int_list
+.dir_u64:
+    movi r20, #8
+.dir_int_list:
+    call .get_data_buf_and_bp
+    mov.s r21, r0 ; data buf
+    mov.s r22, r1 ; bp cap
+.dil_loop:
+    mov.s r0, r17
+    call sh_tok_read_sym_or_imm
+    ; r0=sym_cap, r1=sym_len, r2=imm
+    cbnz r0, .dil_sym
+    mov.s r1, r2
+    cmpi.w32 r20, #1
+    b.eq .dil_p1
+    cmpi.w32 r20, #2
+    b.eq .dil_p2
+    cmpi.w32 r20, #4
+    b.eq .dil_p4
+    mov.s r0, r21
+    call sh_buf_push_u64
+    b .dil_sync
+.dil_p1:
+    mov.s r0, r21
+    call sh_buf_push_u8
+    b .dil_sync
+.dil_p2:
+    mov.s r0, r21
+    call sh_buf_push_u16
+    b .dil_sync
+.dil_p4:
+    mov.s r0, r21
+    call sh_buf_push_u32
+    b .dil_sync
+.dil_sym:
+    ; Push relocation into relocs vec (section=cur_sec, kind=Abs32(3) or Abs64(4))
+    mov.s r23, r0
+    mov.s r24, r1
+    mov.s r0, r16
+    movi r1, #256
+    call sh_mod_get_cap
+    call sh_vec_push_slot
+    stcap r23, [r0, #0]
+    stbit.w64 r24, [r0, #64]
+    ldbit.l.w64 r4, [r16, #640]
+    stbit.l.w64 r4, [r0, #128]
+    mov.s r23, r0
+    mov.s r0, r21
+    call sh_buf_len
+    stbit.l.w64 r0, [r23, #192]
+    movi r4, #4
+    cmpi.w32 r20, #8
+    b.eq .dil_rk
+    movi r4, #3
+.dil_rk:
+    stbit.l.w64 r4, [r23, #256]
+    ; Push placeholder zeroes
+    mov.s r0, r21
+    mov.s r1, zr
+    cmpi.w32 r20, #8
+    b.eq .dil_z8
+    call sh_buf_push_u32
+    b .dil_sync
+.dil_z8:
+    call sh_buf_push_u64
+.dil_sync:
+    mov.s r0, r21
+    mov.s r1, r22
+    call sh_sync_data_bitpos
+    mov.s r0, r17
+    call sh_cur_skip_ws
+    mov.s r0, r17
+    call sh_cur_at_eol
+    cbnz r0, .dir_ret
+    ldcap r1, [r17, #0]
+    ldbit.l.w64 r2, [r17, #128]
+    ldbit.ux.w8 r3, [r1, r2, <<#3]
+    cmpi.w32 r3, #','
+    b.ne .dir_ret
+    addi.w64 r2, r2, #1
+    stbit.l.w64 r2, [r17, #128]
+    b .dil_loop
+
+.dir_ascii:
+    mov.s r20, zr
+    b .dir_str_go
+.dir_asciz:
+    movi r20, #1
+.dir_str_go:
+    call .get_data_buf_and_bp
+    mov.s r21, r0
+    mov.s r22, r1
+    mov.s r0, r17
+    call sh_cur_skip_ws
+    ldcap r23, [r17, #0]
+    ldbit.u.w64 r24, [r17, #64]
+    ldbit.l.w64 r2, [r17, #128]
+    ldbit.ux.w8 r3, [r23, r2, <<#3]
+    cmpi.w32 r3, #'"'
+    b.eq .ds_open
+    adr r0, msg_exp_str
+    call sh_die
+.ds_open:
+    addi.w64 r2, r2, #1
+    mov.s r25, r2 ; pos
+.ds_loop:
+    cmp.w64 r25, r24
+    b.hs .ds_done
+    ldbit.ux.w8 r3, [r23, r25, <<#3]
+    addi.w64 r25, r25, #1
+    cmpi.w32 r3, #'"'
+    b.eq .ds_done
+    cmpi.w32 r3, #'\\'
+    b.ne .ds_push
+    ldbit.ux.w8 r4, [r23, r25, <<#3]
+    addi.w64 r25, r25, #1
+    movi r3, #'\n'
+    cmpi.w32 r4, #'n'
+    b.eq .ds_push
+    movi r3, #'\r'
+    cmpi.w32 r4, #'r'
+    b.eq .ds_push
+    movi r3, #'\t'
+    cmpi.w32 r4, #'t'
+    b.eq .ds_push
+    mov.s r3, zr
+    cmpi.w32 r4, #'0'
+    b.eq .ds_push
+    mov.s r3, r4
+.ds_push:
+    mov.s r0, r21
+    mov.s r1, r3
+    call sh_buf_push_u8
+    b .ds_loop
+.ds_done:
+    stbit.l.w64 r25, [r17, #128]
+    cbz r20, .ds_sync
+    mov.s r0, r21
+    mov.s r1, zr
+    call sh_buf_push_u8
+.ds_sync:
+    mov.s r0, r21
+    mov.s r1, r22
+    call sh_sync_data_bitpos
+    leave #0, #9
+    ret
+
+.dir_zero:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r20, r0
+    ldbit.l.w64 r2, [r16, #640]
+    cmpi.w32 r2, #3
+    b.eq .dz_bss
+    call .get_data_buf_and_bp
+    mov.s r21, r0
+    mov.s r22, r1
+.dz_loop:
+    cbz r20, .dz_sync
+    mov.s r0, r21
+    mov.s r1, zr
+    call sh_buf_push_u8
+    subi.w64 r20, r20, #1
+    b .dz_loop
+.dz_sync:
+    mov.s r0, r21
+    mov.s r1, r22
+    call sh_sync_data_bitpos
+    leave #0, #9
+    ret
+.dz_bss:
+    ldbit.l.w64 r3, [r16, #512]
+    add.w64.wrap r3, r3, r20
+    stbit.l.w64 r3, [r16, #512]
+    leave #0, #9
+    ret
+
+.dir_align:
+    mov.s r0, r17
+    call sh_tok_read_imm
+    mov.s r20, r0
+    cmpi.w64 r20, #1
+    b.ls .dir_ret
+    ldbit.l.w64 r2, [r16, #640]
+    cbz r2, .dir_ret
+    cmpi.w32 r2, #3
+    b.eq .da_bss
+    call .get_data_buf_and_bp
+    mov.s r21, r0
+    mov.s r22, r1
+.da_loop:
+    mov.s r0, r21
+    call sh_buf_len
+    urem.w64.wrap r3, r0, r20
+    cbz r3, .da_sync
+    mov.s r0, r21
+    mov.s r1, zr
+    call sh_buf_push_u8
+    b .da_loop
+.da_sync:
+    mov.s r0, r21
+    mov.s r1, r22
+    call sh_sync_data_bitpos
+    leave #0, #9
+    ret
+.da_bss:
+    ldbit.l.w64 r3, [r16, #512]
+    addi.w64 r3, r3, #0
+    add.w64.wrap r3, r3, r20
+    subi.w64 r3, r3, #1
+    subi.w64 r4, r20, #1
+    not.w64 r4, r4
+    and.w64.wrap r3, r3, r4
+    stbit.l.w64 r3, [r16, #512]
+.dir_ret:
+    leave #0, #9
+    ret
+
+.rodata
+d_text:      .asciz ".text"
+d_rodata:    .asciz ".rodata"
+d_data:      .asciz ".data"
+d_bss:       .asciz ".bss"
+d_global:    .asciz ".global"
+d_globl:     .asciz ".globl"
+d_extern:    .asciz ".extern"
+d_local:     .asciz ".local"
+d_capmode:   .asciz ".capmode"
+d_bits:      .asciz ".bits"
+d_alignbits: .asciz ".alignbits"
+d_u8:        .asciz ".u8"
+d_bytes:     .asciz ".bytes"
+d_u16:       .asciz ".u16"
+d_u32:       .asciz ".u32"
+d_u64:       .asciz ".u64"
+d_ascii:     .asciz ".ascii"
+d_asciz:     .asciz ".asciz"
+d_zero:      .asciz ".zero"
+d_space:     .asciz ".space"
+d_align:     .asciz ".align"
+kw_unchecked: .asciz "unchecked"
+
+msg_exp_comma: .asciz "expected comma\n"
+msg_exp_ident: .asciz "expected identifier\n"
+msg_exp_reg:   .asciz "expected register\n"
+msg_exp_imm:   .asciz "expected immediate\n"
+msg_exp_tgt:   .asciz "expected symbol or immediate\n"
+msg_exp_str:   .asciz "expected string literal\n"
+msg_inst_text: .asciz "instruction outside .text\n"
+msg_unk_dir:   .asciz "unknown directive\n"

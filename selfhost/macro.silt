@@ -31,8 +31,8 @@
 ; sh_strip_comment_len(r0 = line_cap, r1 = line_len) -> r0 = code_len
 sh_strip_comment_len:
     mov.s r2, zr
-    mov.s r3, zr
-    mov.s r4, zr
+    mov.s r3, zr ; 0=outside, '"'=double quote, '\''=single quote
+    mov.s r4, zr ; escape flag
 .sc_loop:
     cmp.w64 r2, r1
     b.hs .sc_done
@@ -47,14 +47,17 @@ sh_strip_comment_len:
     movi r4, #1
     b .sc_next
 .sc_chk_q:
-    cmpi.w32 r5, #'"'
+    cmp.w32 r5, r3
     b.ne .sc_next
     mov.s r3, zr
     b .sc_next
 .sc_out_str:
     cmpi.w32 r5, #'"'
+    b.eq .sc_enter_q
+    cmpi.w32 r5, #'\''
     b.ne .sc_chk_semi
-    movi r3, #1
+.sc_enter_q:
+    mov.s r3, r5
     b .sc_next
 .sc_chk_semi:
     cmpi.w32 r5, #';'
