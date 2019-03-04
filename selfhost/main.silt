@@ -1,0 +1,187 @@
+; Self-hosting Silt toolchain entry driver (stage 1 / stage 2 / stage 3).
+; Usage: <prog> -o <out.sltx> [--entry <symbol>] <input1.silt> <input2.silt> ...
+
+.global _start
+
+.extern sh_buf_new
+.extern sh_buf_data
+.extern sh_buf_len
+.extern sh_vec_new
+.extern sh_vec_len
+.extern sh_vec_push_slot
+.extern sh_vec_get_slot
+.extern sh_read_file
+.extern sh_streq_lit
+.extern sh_expand_macros
+.extern sh_parse_module
+.extern sh_relax_module
+.extern sh_link_and_write_sltx
+.extern sh_print_cstr
+.extern sh_die
+
+.text
+
+_start:
+    hostcall #6 ; argc -> r0
+    mov.s r16, r0 ; argc
+    cmpi.w64 r16, #4
+    b.hs .args_ok
+    adr r0, msg_usage
+    call sh_die
+.args_ok:
+    movi r0, #16
+    call sh_vec_new
+    mov.s r17, r0 ; inputs vec of (cap, len)
+
+    adr r18, default_entry
+    movi r19, #6 ; entry_len = 6 ("_start")
+    mov.s r20, zr ; out_cap
+    mov.s r21, zr ; out_len
+
+    movi r22, #1 ; arg idx (skip argv[0])
+    movi r0, #2048 ; 256B scratch arg buffer
+    stack.alloc r23, r0
+
+.arg_loop:
+    cmp.w64 r22, r16
+    b.hs .args_done
+    mov.s r0, r22
+    mov.s r1, r23
+    movi r2, #255
+    hostcall #7 ; arg_read -> r0 = len
+    mov.s r24, r0
+
+    ; Check `-o`
+    mov.s r0, r23
+    mov.s r1, r24
+    adr r2, flg_o
+    call sh_streq_lit
+    cbz r0, .chk_entry
+    addi.w64 r22, r22, #1
+    cmp.w64 r22, r16
+    b.hs .bad_args
+    movi r0, #2048
+    heap.alloc r20, r0
+    mov.s r0, r22
+    mov.s r1, r20
+    movi r2, #255
+    hostcall #7
+    mov.s r21, r0
+    addi.w64 r22, r22, #1
+    b .arg_loop
+
+.chk_entry:
+    mov.s r0, r23
+    mov.s r1, r24
+    adr r2, flg_entry
+    call sh_streq_lit
+    cbz r0, .add_input
+    addi.w64 r22, r22, #1
+    cmp.w64 r22, r16
+    b.hs .bad_args
+    movi r0, #2048
+    heap.alloc r18, r0
+    mov.s r0, r22
+    mov.s r1, r18
+    movi r2, #255
+    hostcall #7
+    mov.s r19, r0
+    addi.w64 r22, r22, #1
+    b .arg_loop
+
+.add_input:
+    movi r0, #2048
+    heap.alloc r25, r0
+    mov.s r0, r22
+    mov.s r1, r25
+    movi r2, #255
+    hostcall #7
+    mov.s r24, r0
+    mov.s r0, r17
+    call sh_vec_push_slot
+    stcap r25, [r0, #0]
+    stbit.w64 r24, [r0, #64]
+    addi.w64 r22, r22, #1
+    b .arg_loop
+
+.bad_args:
+    adr r0, msg_usage
+    call sh_die
+
+.args_done:
+    cbnz r21, .has_out
+    adr r0, msg_usage
+    call sh_die
+.has_out:
+
+    ; Assemble each input file into mods_vec
+    movi r0, #8
+    call sh_vec_new
+    mov.s r24, r0 ; mods_vec
+    mov.s r0, r17
+    call sh_vec_len
+    mov.s r25, r0 ; nfiles
+    mov.s r26, zr ; fi
+
+.mod_loop:
+    cmp.w64 r26, r25
+    b.hs .mod_done
+    mov.s r0, r17
+    mov.s r1, r26
+    call sh_vec_get_slot
+    ldcap r1, [r0, #0]
+    ldbit.u.w64 r2, [r0, #64]
+    mov.s r0, r1
+    mov.s r1, r2
+    call sh_read_file
+    mov.s r27, r0 ; raw file ByteBuf
+
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r27
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r1
+    mov.s r1, r2
+    call sh_expand_macros
+    mov.s r27, r0 ; expanded ByteBuf
+
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r27
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r1
+    mov.s r1, r2
+    mov.s r2, r26 ; mod_id
+    mov.s r3, zr
+    mov.s r4, zr
+    call sh_parse_module
+    mov.s r27, r0 ; ModIr
+
+    mov.s r1, r26
+    call sh_relax_module
+
+    mov.s r0, r24
+    call sh_vec_push_slot
+    stcap r27, [r0, #0]
+
+    addi.w64 r26, r26, #1
+    b .mod_loop
+
+.mod_done:
+    mov.s r0, r24
+    mov.s r1, r18
+    mov.s r2, r19
+    mov.s r3, r20
+    mov.s r4, r21
+    call sh_link_and_write_sltx
+
+    mov.s r0, zr
+    halt
+
+.rodata
+flg_o:         .asciz "-o"
+flg_entry:     .asciz "--entry"
+default_entry: .asciz "_start"
+msg_usage:     .asciz "usage: silt-self -o <out.sltx> [--entry sym] <inputs.silt...>\n"

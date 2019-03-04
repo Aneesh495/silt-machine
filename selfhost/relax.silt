@@ -1,0 +1,665 @@
+; Self-hosting monotonic branch relaxer and module object finalizer.
+
+.global sh_relax_module
+
+.extern sh_buf_new
+.extern sh_buf_push_u16
+.extern sh_buf_push_u32
+.extern sh_buf_push_u64
+.extern sh_buf_push_bytes
+.extern sh_vec_new
+.extern sh_vec_len
+.extern sh_vec_push_slot
+.extern sh_vec_get_slot
+.extern sh_mod_get_cap
+.extern sh_mod_set_cap
+.extern sh_streq
+.extern sh_symtab_find
+.extern sh_enc_relax_word
+.extern sh_enc_cbz
+.extern sh_enc_movi32
+.extern sh_die
+
+.text
+
+; sh_item_byte_len(r0 = item_cap) -> r0 = byte length (0, 2, 4, 6, or 8)
+sh_item_byte_len:
+    ldbit.u.w64 r1, [r0, #0] ; kind
+    cbz r1, .ibl_0
+    cmpi.w32 r1, #4
+    b.ls .ibl_fixed
+    cmpi.w32 r1, #10
+    b.eq .ibl_4
+    cmpi.w32 r1, #11
+    b.eq .ibl_4
+    cmpi.w32 r1, #12
+    b.eq .ibl_6
+    ; Relaxable (5..9): aux & 0xff = form (0=2B, 1=4B, 2=6B)
+    ldbit.l.w64 r2, [r0, #192]
+    andi.w64 r2, r2, #0xff
+    addi.w64 r2, r2, #1
+    shli.w64 r0, r2, #1
+    ret
+.ibl_fixed:
+    shli.w64 r0, r1, #1
+    ret
+.ibl_4:
+    movi r0, #4
+    ret
+.ibl_6:
+    movi r0, #6
+    ret
+.ibl_0:
+    mov.s r0, zr
+    ret
+
+; sh_fits_relax(r0 = kind [5..9], r1 = form [0..2], r2 = delta_bytes) -> r0 = 1/0
+sh_fits_relax:
+    cmpi.w32 r0, #9
+    b.eq .fr_adr
+    ; Must be 2-byte aligned
+    andi.w64 r3, r2, #1
+    cbnz r3, .fr_no
+    sari.w64 r2, r2, #1 ; parcel offset
+    cbz r1, .fr_short
+    cmpi.w32 r1, #1
+    b.eq .fr_med
+    ; Long (32-bit signed parcel)
+    movi32 r3, #0x80000000
+    sext.w32 r3, r3
+    cmp.w64 r2, r3
+    b.lt .fr_no
+    movi32 r3, #0x7FFFFFFF
+    cmp.w64 r2, r3
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_short:
+    cmpi.w32 r0, #6
+    b.eq .fr_short_cond
+    ; B.S: [-512, 511]
+    movi r3, #-512
+    cmp.w64 r2, r3
+    b.lt .fr_no
+    movi r3, #511
+    cmp.w64 r2, r3
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_short_cond:
+    ; BCC.S: [-32, 31]
+    cmpi.w64 r2, #-32
+    b.lt .fr_no
+    cmpi.w64 r2, #31
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_med:
+    cmpi.w32 r0, #6
+    b.eq .fr_med_cond
+    ; simm24: [-8388608, 8388607]
+    movi32 r3, #0xFF800000
+    sext.w32 r3, r3
+    cmp.w64 r2, r3
+    b.lt .fr_no
+    movi32 r3, #0x007FFFFF
+    cmp.w64 r2, r3
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_med_cond:
+    ; simm20: [-524288, 524287]
+    movi32 r3, #0xFFF80000
+    sext.w32 r3, r3
+    cmp.w64 r2, r3
+    b.lt .fr_no
+    movi32 r3, #0x0007FFFF
+    cmp.w64 r2, r3
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_adr:
+    cbz r1, .fr_no
+    cmpi.w32 r1, #1
+    b.eq .fr_adr_m
+    movi32 r3, #0x80000000
+    sext.w32 r3, r3
+    cmp.w64 r2, r3
+    b.lt .fr_no
+    movi32 r3, #0x7FFFFFFF
+    cmp.w64 r2, r3
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_adr_m:
+    ; simm19 bytes: [-262144, 262143]
+    movi32 r3, #0xFFFC0000
+    sext.w32 r3, r3
+    cmp.w64 r2, r3
+    b.lt .fr_no
+    movi32 r3, #0x0003FFFF
+    cmp.w64 r2, r3
+    b.gt .fr_no
+    movi r0, #1
+    ret
+.fr_no:
+    mov.s r0, zr
+    ret
+
+; Check if (sym_cap, sym_len) is in a Vec of (cap, len) 16B pairs -> r0 = 1/0
+sh_in_name_vec:
+    enter #0, #6
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    call sh_vec_len
+    mov.s r19, r0
+    mov.s r20, zr
+.inv_loop:
+    cmp.w64 r20, r19
+    b.hs .inv_no
+    mov.s r0, r16
+    mov.s r1, r20
+    call sh_vec_get_slot
+    ldcap r2, [r0, #0]
+    ldbit.u.w64 r3, [r0, #64]
+    mov.s r0, r17
+    mov.s r1, r18
+    call sh_streq
+    cbnz r0, .inv_yes
+    addi.w64 r20, r20, #1
+    b .inv_loop
+.inv_yes:
+    movi r0, #1
+    leave #0, #6
+    ret
+.inv_no:
+    mov.s r0, zr
+    leave #0, #6
+    ret
+
+; Find label index in text_items (kind == 0) matching (sym_cap, sym_len) -> r0 = item_idx or -1
+sh_find_text_label:
+    enter #0, #6
+    mov.s r16, r0 ; items vec
+    mov.s r17, r1
+    mov.s r18, r2
+    call sh_vec_len
+    mov.s r19, r0
+    mov.s r20, zr
+.ftl_loop:
+    cmp.w64 r20, r19
+    b.hs .ftl_none
+    mov.s r0, r16
+    mov.s r1, r20
+    call sh_vec_get_slot
+    mov.s r21, r0
+    ldbit.u.w64 r3, [r21, #0]
+    cbnz r3, .ftl_next
+    mov.s r0, r21
+    movi r1, #256
+    call sh_mod_get_cap
+    ldbit.l.w64 r1, [r21, #320]
+    mov.s r2, r17
+    mov.s r3, r18
+    call sh_streq
+    cbnz r0, .ftl_hit
+.ftl_next:
+    addi.w64 r20, r20, #1
+    b .ftl_loop
+.ftl_hit:
+    mov.s r0, r20
+    leave #0, #6
+    ret
+.ftl_none:
+    movi r0, #-1
+    leave #0, #6
+    ret
+
+; Push u48 (6 bytes) or u64 (8 bytes) into ByteBuf
+sh_buf_push_u48:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    call sh_buf_push_u32
+    shri.w64 r1, r17, #32
+    mov.s r0, r16
+    call sh_buf_push_u16
+    leave #0, #2
+    ret
+
+; sh_relax_module(r0 = ModIr cap, r1 = mod_id)
+sh_relax_module:
+    enter #0, #12
+    mov.s r16, r0 ; mod
+    mov.s r17, r1 ; mod_id
+    ldcap r18, [r16, #0] ; text_items vec
+    mov.s r0, r18
+    call sh_vec_len
+    mov.s r19, r0 ; nitems
+
+    mov.s r0, r16
+    movi r1, #448
+    call sh_mod_get_cap
+    mov.s r20, r0 ; externs vec
+
+    mov.s r0, r16
+    movi r1, #384
+    call sh_mod_get_cap
+    mov.s r21, r0 ; globals vec
+
+    ; Pre-pass: non-local/extern targets for unforced relaxables widen to Long (form=2)
+    mov.s r22, zr
+.rm_pre:
+    cmp.w64 r22, r19
+    b.hs .rm_relax_init
+    mov.s r0, r18
+    mov.s r1, r22
+    call sh_vec_get_slot
+    mov.s r23, r0
+    ldbit.u.w64 r3, [r23, #0]
+    cmpi.w32 r3, #5
+    b.lo .rm_pre_next
+    cmpi.w32 r3, #9
+    b.hi .rm_pre_next
+    ldbit.l.w64 r4, [r23, #192]
+    bextu.w1 r5, r4, #8 ; forced?
+    cbnz r5, .rm_pre_next
+
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r24, r0
+    ldbit.l.w64 r25, [r23, #320]
+
+    ; Is extern?
+    mov.s r0, r20
+    mov.s r1, r24
+    mov.s r2, r25
+    call sh_in_name_vec
+    cbnz r0, .rm_set_long
+    ; Is local .text label?
+    mov.s r0, r18
+    mov.s r1, r24
+    mov.s r2, r25
+    call sh_find_text_label
+    cmpi.w64 r0, #0
+    b.ge .rm_pre_next
+.rm_set_long:
+    ldbit.l.w64 r4, [r23, #192]
+    movi r5, #2
+    bins.w8 r4, r5, #0
+    stbit.l.w64 r4, [r23, #192]
+.rm_pre_next:
+    addi.w64 r22, r22, #1
+    b .rm_pre
+
+.rm_relax_init:
+    shli.w64 r26, r19, #1
+    addi.w64 r26, r26, #4 ; max_iters
+    mov.s r27, zr        ; iter
+
+.rm_iter:
+    cmp.w64 r27, r26
+    b.hs .rm_diverge
+    ; Recompute pc_offset for all items
+    mov.s r22, zr
+    mov.s r24, zr ; cur_pc
+.rm_off_loop:
+    cmp.w64 r22, r19
+    b.hs .rm_off_done
+    mov.s r0, r18
+    mov.s r1, r22
+    call sh_vec_get_slot
+    stbit.w64 r24, [r0, #64]
+    call sh_item_byte_len
+    add.w64.wrap r24, r24, r0
+    addi.w64 r22, r22, #1
+    b .rm_off_loop
+.rm_off_done:
+
+    ; Check relaxable distances
+    mov.s r25, zr ; changed = 0
+    mov.s r22, zr
+.rm_chk_loop:
+    cmp.w64 r22, r19
+    b.hs .rm_chk_done
+    mov.s r0, r18
+    mov.s r1, r22
+    call sh_vec_get_slot
+    mov.s r23, r0
+    ldbit.u.w64 r3, [r23, #0]
+    cmpi.w32 r3, #5
+    b.lo .rm_chk_next
+    cmpi.w32 r3, #9
+    b.hi .rm_chk_next
+
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r2, r0
+    ldbit.l.w64 r4, [r23, #320]
+    ; Skip if extern
+    mov.s r0, r20
+    mov.s r1, r2
+    mov.s r2, r4
+    call sh_in_name_vec
+    cbnz r0, .rm_chk_next
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r1, r0
+    ldbit.l.w64 r2, [r23, #320]
+    mov.s r0, r18
+    call sh_find_text_label
+    cmpi.w64 r0, #0
+    b.lt .rm_chk_next
+    mov.s r1, r0
+    mov.s r0, r18
+    call sh_vec_get_slot
+    ldbit.u.w64 r1, [r0, #64]    ; target_pc
+    ldbit.u.w64 r2, [r23, #64]   ; item_pc
+    ldbit.l.w64 r3, [r23, #384]  ; addend
+    add.w64.wrap r1, r1, r3
+    sub.w64.wrap r2, r1, r2      ; delta
+    ldbit.u.w64 r0, [r23, #0]    ; kind
+    ldbit.l.w64 r4, [r23, #192]
+    andi.w64 r1, r4, #0xff       ; form
+    call sh_fits_relax
+    cbnz r0, .rm_chk_next
+
+    ldbit.l.w64 r4, [r23, #192]
+    bextu.w1 r5, r4, #8 ; forced?
+    cbnz r5, .rm_forced_err
+    andi.w64 r1, r4, #0xff
+    cmpi.w32 r1, #2
+    b.hs .rm_forced_err
+    addi.w32 r1, r1, #1
+    bins.w8 r4, r1, #0
+    stbit.l.w64 r4, [r23, #192]
+    movi r25, #1
+.rm_chk_next:
+    addi.w64 r22, r22, #1
+    b .rm_chk_loop
+.rm_chk_done:
+    cbz r25, .rm_emit
+    addi.w64 r27, r27, #1
+    b .rm_iter
+
+.rm_forced_err:
+    adr r0, msg_rel_range
+    call sh_die
+.rm_diverge:
+    adr r0, msg_rel_div
+    call sh_die
+
+; --- Emit final .text bytes, .text symbols, and relocations ---
+.rm_emit:
+    movi r0, #1024
+    call sh_buf_new
+    mov.s r2, r0
+    mov.s r0, r16
+    movi r1, #832
+    call sh_mod_set_cap
+    mov.s r24, r2 ; text_bytes_buf
+
+    ; Set binding on existing non-text symbols in ModIr.syms
+    mov.s r0, r16
+    movi r1, #192
+    call sh_mod_get_cap
+    mov.s r25, r0 ; syms vec
+    mov.s r0, r16
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r26, r0 ; relocs vec
+
+    mov.s r0, r25
+    call sh_vec_len
+    mov.s r22, r0
+    mov.s r27, zr
+.rm_fix_sym_bind:
+    cmp.w64 r27, r22
+    b.hs .rm_emit_items
+    mov.s r0, r25
+    mov.s r1, r27
+    call sh_vec_get_slot
+    mov.s r23, r0
+    ldcap r1, [r23, #0]
+    ldbit.u.w64 r2, [r23, #64]
+    mov.s r0, r21 ; globals
+    call sh_in_name_vec
+    stbit.l.w64 r0, [r23, #256]
+    addi.w64 r27, r27, #1
+    b .rm_fix_sym_bind
+
+.rm_emit_items:
+    mov.s r22, zr
+.rm_el:
+    cmp.w64 r22, r19
+    b.hs .rm_add_externs
+    mov.s r0, r18
+    mov.s r1, r22
+    call sh_vec_get_slot
+    mov.s r23, r0
+    ldbit.u.w64 r3, [r23, #0] ; kind
+    cbz r3, .rm_emit_label
+    cmpi.w32 r3, #1
+    b.eq .rm_emit_16
+    cmpi.w32 r3, #2
+    b.eq .rm_emit_32
+    cmpi.w32 r3, #3
+    b.eq .rm_emit_48
+    cmpi.w32 r3, #4
+    b.eq .rm_emit_64
+    cmpi.w32 r3, #10
+    b.eq .rm_emit_cbz
+    cmpi.w32 r3, #11
+    b.eq .rm_emit_cbnz
+    cmpi.w32 r3, #12
+    b.eq .rm_emit_m32s
+    b .rm_emit_relax
+
+.rm_emit_label:
+    mov.s r0, r25
+    call sh_vec_push_slot
+    mov.s r27, r0
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    stcap r0, [r27, #0]
+    ldbit.l.w64 r1, [r23, #320]
+    stbit.w64 r1, [r27, #64]
+    mov.s r2, zr
+    stbit.l.w64 r2, [r27, #128] ; SectionKind::Text
+    ldbit.u.w64 r3, [r23, #64]
+    stbit.l.w64 r3, [r27, #192]
+    stbit.l.w64 r17, [r27, #320] ; mod_id
+    ; Check global
+    mov.s r2, r1
+    mov.s r1, r0
+    mov.s r0, r21
+    call sh_in_name_vec
+    stbit.l.w64 r0, [r27, #256]
+    b .rm_el_next
+
+.rm_emit_16:
+    ldbit.l.w64 r1, [r23, #128]
+    mov.s r0, r24
+    call sh_buf_push_u16
+    b .rm_el_next
+.rm_emit_32:
+    ldbit.l.w64 r1, [r23, #128]
+    mov.s r0, r24
+    call sh_buf_push_u32
+    b .rm_el_next
+.rm_emit_48:
+    ldbit.l.w64 r1, [r23, #128]
+    mov.s r0, r24
+    call sh_buf_push_u48
+    b .rm_el_next
+.rm_emit_64:
+    ldbit.l.w64 r1, [r23, #128]
+    mov.s r0, r24
+    call sh_buf_push_u64
+    b .rm_el_next
+
+.rm_emit_cbz:
+.rm_emit_cbnz:
+.rm_cb_go:
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r27, r0
+    ldbit.l.w64 r6, [r23, #320]
+    mov.s r0, r20
+    mov.s r1, r27
+    mov.s r2, r6
+    call sh_in_name_vec
+    cbnz r0, .rm_cb_reloc
+    mov.s r0, r18
+    mov.s r1, r27
+    ldbit.l.w64 r2, [r23, #320]
+    call sh_find_text_label
+    cmpi.w64 r0, #0
+    b.lt .rm_cb_reloc
+    mov.s r1, r0
+    mov.s r0, r18
+    call sh_vec_get_slot
+    ldbit.u.w64 r1, [r0, #64]
+    ldbit.u.w64 r2, [r23, #64]
+    ldbit.l.w64 r3, [r23, #384]
+    add.w64.wrap r1, r1, r3
+    sub.w64.wrap r2, r1, r2
+    b .rm_cb_enc
+.rm_cb_reloc:
+    mov.s r0, r26
+    call sh_vec_push_slot
+    stcap r27, [r0, #0]
+    ldbit.l.w64 r6, [r23, #320]
+    stbit.w64 r6, [r0, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r0, #128]
+    ldbit.u.w64 r2, [r23, #64]
+    stbit.l.w64 r2, [r0, #192]
+    movi r3, #1 ; PcRel32M
+    shli.w64 r4, r17, #32
+    orr.w64.wrap r3, r3, r4
+    stbit.l.w64 r3, [r0, #256]
+    ldbit.l.w64 r4, [r23, #384]
+    stbit.l.w64 r4, [r0, #320]
+    mov.s r2, zr
+.rm_cb_enc:
+    ldbit.u.w64 r0, [r23, #0]
+    subi.w64 r0, r0, #10
+    ldbit.l.w64 r1, [r23, #192]
+    call sh_enc_cbz
+    mov.s r1, r0
+    mov.s r0, r24
+    call sh_buf_push_u32
+    b .rm_el_next
+
+.rm_emit_m32s:
+    mov.s r0, r26
+    call sh_vec_push_slot
+    mov.s r27, r0
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    stcap r0, [r27, #0]
+    ldbit.l.w64 r1, [r23, #320]
+    stbit.w64 r1, [r27, #64]
+    mov.s r2, zr
+    stbit.l.w64 r2, [r27, #128]
+    ldbit.u.w64 r3, [r23, #64]
+    addi.w64 r3, r3, #2
+    stbit.l.w64 r3, [r27, #192]
+    movi r4, #3 ; Abs32
+    shli.w64 r5, r17, #32
+    orr.w64.wrap r4, r4, r5
+    stbit.l.w64 r4, [r27, #256]
+    ldbit.l.w64 r0, [r23, #192]
+    mov.s r1, zr
+    mov.s r2, zr
+    call sh_enc_movi32
+    mov.s r1, r0
+    mov.s r0, r24
+    call sh_buf_push_u48
+    b .rm_el_next
+
+.rm_emit_relax:
+    mov.s r0, r23
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r27, r0 ; sym_cap
+    ldbit.l.w64 r6, [r23, #320] ; sym_len
+    ; Check local text target (unless in externs)
+    mov.s r0, r20
+    mov.s r1, r27
+    mov.s r2, r6
+    call sh_in_name_vec
+    cbnz r0, .rm_er_reloc
+    mov.s r0, r18
+    mov.s r1, r27
+    ldbit.l.w64 r2, [r23, #320]
+    call sh_find_text_label
+    cmpi.w64 r0, #0
+    b.lt .rm_er_reloc
+    mov.s r1, r0
+    mov.s r0, r18
+    call sh_vec_get_slot
+    ldbit.u.w64 r1, [r0, #64]
+    ldbit.u.w64 r2, [r23, #64]
+    ldbit.l.w64 r3, [r23, #384]
+    add.w64.wrap r1, r1, r3
+    sub.w64.wrap r3, r1, r2 ; delta
+    b .rm_er_enc
+.rm_er_reloc:
+    mov.s r0, r26
+    call sh_vec_push_slot
+    stcap r27, [r0, #0]
+    ldbit.l.w64 r6, [r23, #320]
+    stbit.w64 r6, [r0, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r0, #128]
+    ldbit.u.w64 r2, [r23, #64]
+    stbit.l.w64 r2, [r0, #192]
+    ldbit.l.w64 r3, [r23, #192]
+    andi.w64 r3, r3, #0xff ; form = 0,1,2 -> PcRel16, PcRel32M, PcRel48L!
+    shli.w64 r4, r17, #32
+    orr.w64.wrap r3, r3, r4
+    stbit.l.w64 r3, [r0, #256]
+    ldbit.l.w64 r4, [r23, #384]
+    stbit.l.w64 r4, [r0, #320]
+    mov.s r3, zr
+.rm_er_enc:
+    ldbit.u.w64 r0, [r23, #0]
+    ldbit.l.w64 r4, [r23, #192]
+    andi.w64 r1, r4, #0xff
+    bextu.w8 r2, r4, #16
+    call sh_enc_relax_word
+    mov.s r1, r0
+    ldbit.l.w64 r4, [r23, #192]
+    andi.w64 r4, r4, #0xff
+    mov.s r0, r24
+    cbz r4, .rm_pw16
+    cmpi.w32 r4, #1
+    b.eq .rm_pw32
+    call sh_buf_push_u48
+    b .rm_el_next
+.rm_pw16:
+    call sh_buf_push_u16
+    b .rm_el_next
+.rm_pw32:
+    call sh_buf_push_u32
+
+.rm_el_next:
+    addi.w64 r22, r22, #1
+    b .rm_el
+
+.rm_add_externs:
+    leave #0, #12
+    ret
+
+.rodata
+msg_rel_range: .asciz "forced narrow branch out of range\n"
+msg_rel_div:   .asciz "relaxation failed to converge\n"
