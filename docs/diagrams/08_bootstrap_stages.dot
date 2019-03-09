@@ -1,0 +1,27 @@
+digraph BootstrapStages {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.4, ranksep=0.45, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt Four-Stage Self-Hosting Trust & Fixed-Point Chain"];
+  node [shape=box, style="rounded,filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Helvetica"];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  cseed [label="c_abi/bootstrap_seed.c\n(Zero-Dependency C17 Auditor)"];
+  rust [label="Stage 0: Rust Toolchain\n(silt-asm + silt-obj)"];
+  src [label="selfhost/*.silt (11 modules)\nmem_io, crypto, str_util, symtab, macro,\nisa_enc, parser_dir, parser_instr, relax, linker, main", fillcolor="#f9f5e7"];
+  st1 [label="Stage 1 Executable\n(stage1.sltx via Stage 0)"];
+  st2 [label="Stage 2 Executable\n(stage2.sltx via Stage 1 on VM)"];
+  st3 [label="Stage 3 Executable\n(stage3.sltx via Stage 2 on VM)"];
+  eq [label="Bitwise Fixed Point\nSHA-256(stage2) == SHA-256(stage3)", shape=diamond, fillcolor="#e8f6ec", color="#1f6d3d"];
+  user [label="Stage 3 Multi-Module\nUser Program Test (ref == opt)"];
+
+  rust -> st1 [label="assembles"];
+  src -> st1;
+  st1 -> st2 [label="assembles & links"];
+  src -> st2;
+  st2 -> st3 [label="assembles & links"];
+  src -> st3;
+  st2 -> eq;
+  st3 -> eq;
+  cseed -> st1 [style=dashed, label="audits"];
+  cseed -> st2 [style=dashed, label="audits"];
+  cseed -> st3 [style=dashed, label="audits"];
+  st3 -> user [label="builds"];
+}
