@@ -337,9 +337,25 @@ impl A64Assembler {
         self.emit(0x9a80_0000 | (((rm & 31) as u32) << 16) | (((cond & 15) as u32) << 12) | (((rn & 31) as u32) << 5) | ((rd & 31) as u32))
     }
 
+    pub fn csinv(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg, cond: u8) -> usize {
+        self.emit(0xda80_0000 | (((rm & 31) as u32) << 16) | (((cond & 15) as u32) << 12) | (((rn & 31) as u32) << 5) | ((rd & 31) as u32))
+    }
+
     pub fn cset(&mut self, rd: A64Reg, cond: u8) -> usize {
         let inv_cond = (cond ^ 1) & 15;
         self.emit(0x9a9f_07e0 | ((inv_cond as u32) << 12) | ((rd & 31) as u32))
+    }
+
+    pub fn umulh(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) -> usize {
+        self.emit(0x9bc0_7c00 | (((rm & 31) as u32) << 16) | (((rn & 31) as u32) << 5) | ((rd & 31) as u32))
+    }
+
+    pub fn smulh(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) -> usize {
+        self.emit(0x9b40_7c00 | (((rm & 31) as u32) << 16) | (((rn & 31) as u32) << 5) | ((rd & 31) as u32))
+    }
+
+    pub fn msr_nzcv(&mut self, rt: A64Reg) -> usize {
+        self.emit(0xd51b_4200 | ((rt & 31) as u32))
     }
 
     pub fn ldr_u64_imm(&mut self, rt: A64Reg, rn: A64Reg, uimm_bytes: u16) -> usize {
