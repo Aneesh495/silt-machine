@@ -56,6 +56,10 @@ fn oracle_verify_a64_encodings_with_llvm_mc() {
     asm.ldp_post(X29_FP, X30_LR, XZR_SP, 16);
     asm.svc(0);
     asm.ret(X30_LR);
+    asm.csinv(X0, X1, X2, 2);
+    asm.umulh(X0, X1, X2);
+    asm.smulh(X0, X1, X2);
+    asm.msr_nzcv(X0);
 
     let mc_input = "\
 add x0, x1, x2
@@ -84,6 +88,10 @@ stp x29, x30, [sp, #-16]!
 ldp x29, x30, [sp], #16
 svc #0
 ret
+csinv x0, x1, x2, hs
+umulh x0, x1, x2
+smulh x0, x1, x2
+msr nzcv, x0
 ";
     let mut child = Command::new(llvm_mc)
         .args(["-triple=aarch64-linux-gnu", "--show-encoding"])
@@ -264,6 +272,95 @@ _start:
     halt
 "#,
         ),
+        (
+            "sat_alu_and_wrflags",
+            r#"
+.global _start
+.text
+_start:
+    movi r1, #200
+    movi r2, #100
+    add.w8.satu r3, r1, r2
+    sub.w8.satu r4, r2, r1
+    movi r5, #120
+    movi r6, #30
+    add.w8.sats r7, r5, r6
+    mul.w16.satu r8, r1, r3
+    movi r9, #0xA
+    wrflags r9
+    rdflags r10
+    andi.w8 r10, r10, #0xF
+    add.w64.wrap r0, r3, r7
+    add.w64.wrap r0, r0, r10
+    add.w64.wrap r0, r0, r4
+    add.w64.wrap r0, r0, r8
+    halt
+"#,
+        ),
+        (
+            "callr_enter12",
+            r#"
+.global _start
+.text
+_start:
+    movi r0, #255
+    movi r1, #127
+    adr r11, helper12
+    callr r11
+    halt
+helper12:
+    enter #0, #12
+    mov.s r25, r0
+    mov.s r26, r1
+    movi r27, #5
+    add.w64.wrap r0, r25, r26
+    add.w64.wrap r0, r0, r27
+    leave #0, #12
+    ret
+"#,
+        ),
+        (
+            "stackalloc_slice_bscopy_capstore",
+            r#"
+.global _start
+.text
+_start:
+    movi r1, #128
+    stack.alloc r17, r1
+    movi r2, #0xDEAD
+    stbit.w16 r2, [r17, #7]
+    cap.offi r18, r17, #64
+    movi r3, #64
+    cap.slice r19, r18, r3
+    bitslice.copy r19, r17, r3
+    ldbit.u.w16 r20, [r19, #7]
+    movi r1, #128
+    heap.alloc r21, r1
+    stcap r19, [r21, #64]
+    ldcap r22, [r21, #64]
+    ldbit.u.w16 r23, [r22, #7]
+    heap.free r21
+    add.w64.wrap r0, r20, r23
+    halt
+"#,
+        ),
+        (
+            "trap_dangling_stack_alloc",
+            r#"
+.global _start
+.text
+_start:
+    call make_dangling
+    ldbit.u.w8 r0, [r0, #0]
+    halt
+make_dangling:
+    enter #0, #1
+    movi r1, #64
+    stack.alloc r0, r1
+    leave #0, #1
+    ret
+"#,
+        ),
     ];
 
     for (idx, (name, src)) in cases.iter().enumerate() {
@@ -313,4 +410,120 @@ _start:
     }
 
     let _ = std::fs::remove_file(&harness_bin);
+}
+
+#[test]
+fn c17_bidirectional_abi_and_asan_ubsan_check() {
+    if !cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let src = r#"
+.global _start
+.text
+_start:
+    movi r1, #64
+    heap.alloc r2, r1
+    movi r3, #0x4B
+    stbit.w8 r3, [r2, #0]
+    movi r3, #0x4F
+    stbit.w8 r3, [r2, #8]
+    mov.s r1, r2
+    movi r0, #1
+    movi r2, #2
+    hostcall #1
+    mov.s r3, r0
+    movi r0, #88
+    add.w64.wrap r0, r0, r3
+    halt
+"#;
+    let exe = assemble_and_link_single("cabi_bi", "bi.silt", src, "_start").unwrap();
+    let lowered = lower_executable(&exe, NativeTarget::DarwinCAbi).unwrap();
+
+    let driver_c = temp_path("cabi_driver.c");
+    let driver_bin = temp_path("cabi_driver_bin");
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let rt_dir = PathBuf::from(manifest_dir).join("../../c_abi");
+
+    let code_hex: String = lowered
+        .a64_code
+        .iter()
+        .map(|b| format!("0x{b:02x},"))
+        .collect::<Vec<_>>()
+        .join("");
+
+    let c_src = format!(
+        r#"#include "{rt}/silt_runtime.h"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+static uint64_t my_cb(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t ctx_ptr) {{
+    (void)ctx_ptr;
+    return a0 + a1 + a2;
+}}
+
+int main(void) {{
+    static const uint8_t code[] = {{ {code_hex} }};
+    uint8_t c_host_buf[16] = {{0}};
+    uint8_t cap_pool[256] = {{0}};
+    SiltNativeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cap_cur = (uint64_t)(uintptr_t)cap_pool;
+    ctx.cap_end = ctx.cap_cur + sizeof(cap_pool);
+    ctx.static_hdr_gen = 1;
+
+    uint64_t rw_cap = silt_make_cap(&ctx, c_host_buf, 0, 128, 3);
+    uint8_t *wptr = silt_cap_write_ptr(rw_cap, 8);
+    assert(wptr != NULL);
+    memcpy(wptr, "C17-HOST", 8);
+    assert(silt_cap_write_ptr(rw_cap, 32) == NULL); /* OOB guard */
+    assert(silt_cap_read_ptr(rw_cap, 8) != NULL);
+
+    int64_t res = 0;
+    int trapped = 0;
+    uint64_t tcode = 0;
+    uint8_t out_buf[64] = {{0}};
+    size_t out_len = sizeof(out_buf);
+    int rc = silt_exec_a64_blob_ext(
+        code, sizeof(code), NULL, 0, NULL, 0, 0,
+        0, NULL, my_cb, &res, &trapped, &tcode, out_buf, &out_len
+    );
+    assert(rc == 0 && trapped == 0);
+    assert(res == 90);
+    assert(out_len == 2 && out_buf[0] == 'K' && out_buf[1] == 'O');
+    return 0;
+}}
+"#,
+        rt = rt_dir.display()
+    );
+    std::fs::write(&driver_c, c_src).unwrap();
+
+    let cc_out = Command::new("cc")
+        .args([
+            "-std=c17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-O1",
+        ])
+        .arg(&driver_c)
+        .arg(rt_dir.join("silt_runtime.c"))
+        .arg("-o")
+        .arg(&driver_bin)
+        .output()
+        .unwrap();
+    assert!(
+        cc_out.status.success(),
+        "C17 driver compile failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run_out = Command::new(&driver_bin).output().unwrap();
+    assert!(
+        run_out.status.success(),
+        "C17 driver run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let _ = std::fs::remove_file(&driver_c);
+    let _ = std::fs::remove_file(&driver_bin);
 }

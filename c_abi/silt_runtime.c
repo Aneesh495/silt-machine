@@ -45,6 +45,44 @@ const uint8_t *silt_cap_read_ptr(uint64_t tagged_cap, uint64_t needed_bytes) {
     return (const uint8_t *)(uintptr_t)(desc->host_base + (desc->bit_offset >> 3));
 }
 
+uint8_t *silt_cap_write_ptr(uint64_t tagged_cap, uint64_t needed_bytes) {
+    if ((tagged_cap & SILT_CAP_TAG_MASK) != SILT_CAP_TAG_VAL) {
+        return NULL;
+    }
+    const SiltCapDesc *desc = (const SiltCapDesc *)(uintptr_t)(tagged_cap & SILT_CAP_PTR_MASK);
+    const uint32_t *live_gen = (const uint32_t *)(uintptr_t)desc->region_hdr_ptr;
+    if (!live_gen || *live_gen != desc->expected_gen) {
+        return NULL;
+    }
+    if ((desc->perms & 2u) == 0) {
+        return NULL;
+    }
+    uint64_t needed_bits = needed_bytes * 8ULL;
+    if (desc->bit_offset < desc->base_bit) {
+        return NULL;
+    }
+    if (desc->bit_offset + needed_bits > desc->base_bit + desc->len_bits) {
+        return NULL;
+    }
+    return (uint8_t *)(uintptr_t)(desc->host_base + (desc->bit_offset >> 3));
+}
+
+uint64_t silt_make_cap(SiltNativeCtx *ctx, void *host_buf, uint64_t bit_offset, uint64_t len_bits, uint32_t perms) {
+    if (!ctx || ctx->cap_cur + sizeof(SiltCapDesc) > ctx->cap_end) {
+        return 0;
+    }
+    SiltCapDesc *desc = (SiltCapDesc *)(uintptr_t)ctx->cap_cur;
+    ctx->cap_cur += sizeof(SiltCapDesc);
+    desc->host_base = (uint64_t)(uintptr_t)host_buf;
+    desc->bit_offset = bit_offset;
+    desc->base_bit = 0;
+    desc->len_bits = len_bits;
+    desc->perms = perms;
+    desc->expected_gen = 1;
+    desc->region_hdr_ptr = (uint64_t)(uintptr_t)&ctx->static_hdr_gen;
+    return SILT_CAP_TAG_VAL | ((uint64_t)(uintptr_t)desc & SILT_CAP_PTR_MASK);
+}
+
 static uint64_t silt_c_hostcall_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t id) {
     if (id == 0) {
         g_trap_code = 0;
@@ -67,15 +105,24 @@ static uint64_t silt_c_hostcall_handler(uint64_t a0, uint64_t a1, uint64_t a2, u
         ssize_t w = write(fd, ptr, (size_t)len);
         return w < 0 ? 0 : (uint64_t)w;
     }
+    if (id == 6) {
+        return 0;
+    }
+    if (id == 8) {
+        return a0;
+    }
     silt_c_trap_handler(14);
     return 0;
 }
 
-int silt_exec_a64_blob(
+int silt_exec_a64_blob_ext(
     const uint8_t *code, size_t code_len,
     const uint8_t *rodata, size_t rodata_len,
     const uint8_t *data, size_t data_len,
     size_t bss_len,
+    uint64_t argc,
+    const uint64_t *argv_vals,
+    silt_c_ext_fn ext_cb,
     int64_t *out_result,
     int *out_trapped,
     uint64_t *out_trap_code,
@@ -85,6 +132,7 @@ int silt_exec_a64_blob(
 #if !defined(__aarch64__) && !defined(__arm64__)
     (void)code; (void)code_len; (void)rodata; (void)rodata_len;
     (void)data; (void)data_len; (void)bss_len;
+    (void)argc; (void)argv_vals; (void)ext_cb;
     (void)out_result; (void)out_trapped; (void)out_trap_code;
     (void)out_stdout; (void)inout_stdout_len;
     return -1;
@@ -118,9 +166,9 @@ int silt_exec_a64_blob(
     uint8_t *rw_buf = (uint8_t *)calloc(1, rw_alloc);
     if (data_len > 0 && data) memcpy(rw_buf, data, data_len);
 
-    size_t cap_pool_sz = 64 * 1024;
-    size_t heap_meta_sz = 16 * 1024;
-    size_t heap_arena_sz = 1024 * 1024;
+    size_t cap_pool_sz = 1024 * 1024;
+    size_t heap_meta_sz = 128 * 1024;
+    size_t heap_arena_sz = 4 * 1024 * 1024;
     uint8_t *cap_pool = (uint8_t *)calloc(1, cap_pool_sz);
     uint8_t *heap_meta = (uint8_t *)calloc(1, heap_meta_sz);
     uint8_t *heap_arena = (uint8_t *)calloc(1, heap_arena_sz);
@@ -132,6 +180,8 @@ int silt_exec_a64_blob(
     ctx.heap_cur = (uint64_t)(uintptr_t)heap_arena;
     ctx.heap_end = ctx.heap_cur + heap_arena_sz;
     ctx.heap_meta_cur = (uint64_t)(uintptr_t)heap_meta;
+    ctx.argc = argc;
+    ctx.argv = (uint64_t)(uintptr_t)argv_vals;
     ctx.rodata_ptr = (uint64_t)(uintptr_t)ro_buf;
     ctx.rodata_len_bits = (uint64_t)rodata_len * 8ULL;
     ctx.data_ptr = (uint64_t)(uintptr_t)rw_buf;
@@ -141,6 +191,7 @@ int silt_exec_a64_blob(
     ctx.host_cb = (uint64_t)(uintptr_t)&silt_c_hostcall_handler;
     ctx.trap_cb = (uint64_t)(uintptr_t)&silt_c_trap_handler;
     ctx.static_hdr_gen = 1;
+    ctx.c_ext_cb = (uint64_t)(uintptr_t)ext_cb;
 
     g_stdout_buf = out_stdout;
     g_stdout_len = inout_stdout_len;
@@ -172,6 +223,23 @@ int silt_exec_a64_blob(
     munmap(exec_mem, alloc_code);
     return 0;
 #endif
+}
+
+int silt_exec_a64_blob(
+    const uint8_t *code, size_t code_len,
+    const uint8_t *rodata, size_t rodata_len,
+    const uint8_t *data, size_t data_len,
+    size_t bss_len,
+    int64_t *out_result,
+    int *out_trapped,
+    uint64_t *out_trap_code,
+    uint8_t *out_stdout,
+    size_t *inout_stdout_len
+) {
+    return silt_exec_a64_blob_ext(
+        code, code_len, rodata, rodata_len, data, data_len, bss_len,
+        0, NULL, NULL, out_result, out_trapped, out_trap_code, out_stdout, inout_stdout_len
+    );
 }
 
 #ifdef SILT_C_ABI_MAIN

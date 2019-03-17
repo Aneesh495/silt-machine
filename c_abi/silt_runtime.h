@@ -44,12 +44,37 @@ typedef struct SiltNativeCtx {
     uint32_t static_hdr_pad;
     uint64_t heap_meta_cur;
     uint64_t entry_sp;
+    uint64_t frame_hdr;
+    uint64_t c_ext_cb;
 } SiltNativeCtx;
 
 typedef int64_t (*silt_entry_fn)(SiltNativeCtx *ctx);
+typedef uint64_t (*silt_c_ext_fn)(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t ctx_ptr);
 
 /* Unpacks a Silt capability handle and returns host byte pointer if valid and readable. */
 const uint8_t *silt_cap_read_ptr(uint64_t tagged_cap, uint64_t needed_bytes);
+
+/* Unpacks a Silt capability handle and returns mutable host pointer if valid and writable. */
+uint8_t *silt_cap_write_ptr(uint64_t tagged_cap, uint64_t needed_bytes);
+
+/* Constructs a tagged 0x5A capability descriptor over a C host buffer inside ctx->cap_cur..cap_end. */
+uint64_t silt_make_cap(SiltNativeCtx *ctx, void *host_buf, uint64_t bit_offset, uint64_t len_bits, uint32_t perms);
+
+/* Registers an external C17 callback invocable from Silt and executes the JITted blob. */
+int silt_exec_a64_blob_ext(
+    const uint8_t *code, size_t code_len,
+    const uint8_t *rodata, size_t rodata_len,
+    const uint8_t *data, size_t data_len,
+    size_t bss_len,
+    uint64_t argc,
+    const uint64_t *argv_vals,
+    silt_c_ext_fn ext_cb,
+    int64_t *out_result,
+    int *out_trapped,
+    uint64_t *out_trap_code,
+    uint8_t *out_stdout,
+    size_t *inout_stdout_len
+);
 
 /* Runs a raw lowered A64 binary blob via AAPCS64 C ABI on AArch64 hosts. */
 int silt_exec_a64_blob(
