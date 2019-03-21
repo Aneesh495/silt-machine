@@ -1,0 +1,249 @@
+; Standard library: bit-cursor stream reader, writer, and LEB128/varint codec.
+; BitBuf struct (256 bits = 32 bytes):
+;   +0   bits: backing BitCap (64 bits, stcap)
+;   +64  bits: bit_pos (u64)
+;   +128 bits: bit_len (u64, current written/readable limit)
+;   +192 bits: cap_bits (u64, backing capacity in bits)
+
+.global std_bb_new
+.global std_bb_wrap
+.global std_bb_free
+.global std_bb_write_bits
+.global std_bb_read_bits_u
+.global std_bb_read_bits_s
+.global std_bb_align_up
+.global std_bb_remaining
+.global std_bb_seek
+.global std_bb_write_uvarint
+.global std_bb_read_uvarint
+
+.text
+
+; std_bb_new(r0 = cap_bits) -> r0 = BitBuf cap
+std_bb_new:
+    enter #0, #3
+    mov.s r16, r0
+    cmpi.w64 r16, #64
+    b.hs .sbn_ok
+    movi r16, #64
+.sbn_ok:
+    movi r0, #256
+    heap.alloc r17, r0
+    heap.alloc r18, r16
+    stcap r18, [r17, #0]
+    mov.s r1, zr
+    stbit.w64 r1, [r17, #64]
+    stbit.l.w64 r1, [r17, #128]
+    stbit.l.w64 r16, [r17, #192]
+    mov.s r0, r17
+    leave #0, #3
+    ret
+
+; std_bb_wrap(r0 = backing_cap, r1 = len_bits) -> r0 = BitBuf cap (cursor=0, non-owning)
+std_bb_wrap:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r0, #256
+    heap.alloc r0, r0
+    stcap r16, [r0, #0]
+    mov.s r2, zr
+    stbit.w64 r2, [r0, #64]
+    stbit.l.w64 r17, [r0, #128]
+    stbit.l.w64 r17, [r0, #192]
+    leave #0, #2
+    ret
+
+; std_bb_free(r0 = BitBuf cap)
+std_bb_free:
+    ldcap r1, [r0, #0]
+    heap.free r1
+    heap.free r0
+    ret
+
+; std_bb_remaining(r0 = BitBuf cap) -> r0 = remaining bits (bit_len - bit_pos)
+std_bb_remaining:
+    ldbit.u.w64 r1, [r0, #64]
+    ldbit.l.w64 r2, [r0, #128]
+    cmp.w64 r2, r1
+    b.ls .sbr_zero
+    sub.w64.wrap r0, r2, r1
+    ret
+.sbr_zero:
+    mov.s r0, zr
+    ret
+
+; std_bb_seek(r0 = BitBuf cap, r1 = new_bit_pos) -> r0 = 1 if ok else 0
+std_bb_seek:
+    ldbit.l.w64 r2, [r0, #128]
+    cmp.w64 r1, r2
+    b.hi .sbs_bad
+    stbit.w64 r1, [r0, #64]
+    movi r0, #1
+    ret
+.sbs_bad:
+    mov.s r0, zr
+    ret
+
+; Internal grow helper: ensure BitBuf has `extra_bits` from current `bit_pos`
+std_bb_ensure:
+    enter #0, #5
+    mov.s r16, r0
+    ldbit.u.w64 r17, [r16, #64]
+    add.w64.wrap r18, r17, r1
+    ldbit.l.w64 r19, [r16, #192]
+    cmp.w64 r18, r19
+    b.ls .sbe_done
+    shli.w64 r20, r19, #1
+    movi r2, #256
+    add.w64.wrap r18, r18, r2
+    cmp.w64 r20, r18
+    b.hs .sbe_got
+    mov.s r20, r18
+.sbe_got:
+    heap.alloc r2, r20
+    ldcap r1, [r16, #0]
+    ldbit.l.w64 r3, [r16, #128]
+    bitslice.copy r2, r1, r3
+    heap.free r1
+    stcap r2, [r16, #0]
+    stbit.l.w64 r20, [r16, #192]
+.sbe_done:
+    leave #0, #5
+    ret
+
+; std_bb_write_bits(r0 = BitBuf cap, r1 = val, r2 = width [1..64])
+std_bb_write_bits:
+    enter #0, #4
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    cbz r18, .sbw_done
+    cmpi.w64 r18, #64
+    b.hi .sbw_done
+    mov.s r1, r18
+    call std_bb_ensure
+    ldcap r3, [r16, #0]
+    ldbit.u.w64 r4, [r16, #64]
+    cap.off r5, r3, r4
+    ; Write bit-by-bit in little-bit-endian for arbitrary 1..=64 widths
+    mov.s r6, zr
+.sbw_bit:
+    cmp.w64 r6, r18
+    b.hs .sbw_upd
+    shr.w64.wrap r7, r17, r6
+    andi.w64 r7, r7, #1
+    stbit.x.w1 r7, [r5, r6, <<#0]
+    addi.w64 r6, r6, #1
+    b .sbw_bit
+.sbw_upd:
+    add.w64.wrap r4, r4, r18
+    stbit.w64 r4, [r16, #64]
+    ldbit.l.w64 r8, [r16, #128]
+    cmp.w64 r4, r8
+    b.ls .sbw_done
+    stbit.l.w64 r4, [r16, #128]
+.sbw_done:
+    leave #0, #4
+    ret
+
+; std_bb_read_bits_u(r0 = BitBuf cap, r1 = width [1..64]) -> r0 = u64
+std_bb_read_bits_u:
+    ldcap r2, [r0, #0]
+    ldbit.u.w64 r3, [r0, #64]
+    cap.off r4, r2, r3
+    mov.s r5, zr ; acc
+    mov.s r6, zr ; i
+.sru_loop:
+    cmp.w64 r6, r1
+    b.hs .sru_done
+    ldbit.ux.w1 r7, [r4, r6, <<#0]
+    shl.w64.wrap r7, r7, r6
+    orr.w64.wrap r5, r5, r7
+    addi.w64 r6, r6, #1
+    b .sru_loop
+.sru_done:
+    add.w64.wrap r3, r3, r1
+    stbit.w64 r3, [r0, #64]
+    mov.s r0, r5
+    ret
+
+; std_bb_read_bits_s(r0 = BitBuf cap, r1 = width [1..64]) -> r0 = sign-extended i64
+std_bb_read_bits_s:
+    enter #0, #2
+    mov.s r16, r1
+    call std_bb_read_bits_u
+    cbz r16, .srs_done
+    cmpi.w64 r16, #64
+    b.hs .srs_done
+    movi r2, #64
+    sub.w64.wrap r2, r2, r16
+    shl.w64.wrap r0, r0, r2
+    sar.w64.wrap r0, r0, r2
+.srs_done:
+    leave #0, #2
+    ret
+
+; std_bb_align_up(r0 = BitBuf cap, r1 = pow2_align_bits)
+std_bb_align_up:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    cmpi.w64 r17, #1
+    b.ls .sba_done
+    ldbit.u.w64 r2, [r16, #64]
+    subi.w64 r3, r17, #1
+    and.w64.wrap r4, r2, r3
+    cbz r4, .sba_done
+    sub.w64.wrap r5, r17, r4
+    mov.s r0, r16
+    mov.s r1, zr
+    mov.s r2, r5
+    call std_bb_write_bits
+.sba_done:
+    leave #0, #3
+    ret
+
+; std_bb_write_uvarint(r0 = BitBuf cap, r1 = val)
+std_bb_write_uvarint:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+.swv_loop:
+    andi.w64 r1, r17, #0x7f
+    shri.w64 r17, r17, #7
+    cbz r17, .swv_last
+    orri.w64 r1, r1, #0x80
+    mov.s r0, r16
+    movi r2, #8
+    call std_bb_write_bits
+    b .swv_loop
+.swv_last:
+    mov.s r0, r16
+    movi r2, #8
+    call std_bb_write_bits
+    leave #0, #2
+    ret
+
+; std_bb_read_uvarint(r0 = BitBuf cap) -> r0 = u64
+std_bb_read_uvarint:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, zr ; acc
+    mov.s r18, zr ; shift
+.srv_loop:
+    mov.s r0, r16
+    movi r1, #8
+    call std_bb_read_bits_u
+    andi.w64 r2, r0, #0x7f
+    shl.w64.wrap r2, r2, r18
+    orr.w64.wrap r17, r17, r2
+    andi.w64 r3, r0, #0x80
+    cbz r3, .srv_done
+    addi.w64 r18, r18, #7
+    cmpi.w64 r18, #64
+    b.lo .srv_loop
+.srv_done:
+    mov.s r0, r17
+    leave #0, #3
+    ret
