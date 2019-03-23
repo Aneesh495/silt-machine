@@ -1,0 +1,253 @@
+; Standard library: UTF-8 encoder, decoder, validator, and codepoint counter.
+
+.global std_utf8_decode_next
+.global std_utf8_encode
+.global std_utf8_char_count
+.global std_utf8_validate
+
+.text
+
+; std_utf8_decode_next(r0 = cap, r1 = byte_len, r2 = pos) -> r0 = codepoint (-1 on invalid), r1 = new_pos
+std_utf8_decode_next:
+    cmp.w64 r2, r1
+    b.hs .ud_bad
+    ldbit.ux.w8 r3, [r0, r2, <<#3]
+    ; 1-byte ASCII: < 0x80
+    movi r12, #0x80
+    cmp.w32 r3, r12
+    b.hs .ud_multi
+    mov.s r0, r3
+    addi.w64 r1, r2, #1
+    ret
+.ud_multi:
+    ; Reject continuation/overlong start < 0xC2 or > 0xF4
+    movi r4, #0xC2
+    cmp.w32 r3, r4
+    b.lo .ud_bad
+    movi r4, #0xF4
+    cmp.w32 r3, r4
+    b.hi .ud_bad
+    movi r4, #0xE0
+    cmp.w32 r3, r4
+    b.lo .ud_2
+    movi r4, #0xF0
+    cmp.w32 r3, r4
+    b.lo .ud_3
+
+    ; 4-byte sequence
+    addi.w64 r5, r2, #4
+    cmp.w64 r5, r1
+    b.hi .ud_bad
+    addi.w64 r6, r2, #1
+    ldbit.ux.w8 r7, [r0, r6, <<#3]
+    mov.s r8, r7
+    andi.w32 r9, r8, #0xC0
+    cmp.w32 r9, r12
+    b.ne .ud_bad
+    addi.w64 r6, r2, #2
+    ldbit.ux.w8 r9, [r0, r6, <<#3]
+    andi.w32 r10, r9, #0xC0
+    cmp.w32 r10, r12
+    b.ne .ud_bad
+    addi.w64 r6, r2, #3
+    ldbit.ux.w8 r10, [r0, r6, <<#3]
+    andi.w32 r11, r10, #0xC0
+    cmp.w32 r11, r12
+    b.ne .ud_bad
+    andi.w32 r3, r3, #0x07
+    andi.w32 r8, r8, #0x3F
+    andi.w32 r9, r9, #0x3F
+    andi.w32 r10, r10, #0x3F
+    shli.w32 r3, r3, #18
+    shli.w32 r8, r8, #12
+    shli.w32 r9, r9, #6
+    orr.w32.wrap r0, r3, r8
+    orr.w32.wrap r0, r0, r9
+    orr.w32.wrap r0, r0, r10
+    movi32 r11, #0x10000
+    cmp.w32 r0, r11
+    b.lo .ud_bad
+    movi32 r11, #0x10FFFF
+    cmp.w32 r0, r11
+    b.hi .ud_bad
+    mov.s r1, r5
+    ret
+
+.ud_2:
+    addi.w64 r5, r2, #2
+    cmp.w64 r5, r1
+    b.hi .ud_bad
+    addi.w64 r6, r2, #1
+    ldbit.ux.w8 r7, [r0, r6, <<#3]
+    andi.w32 r8, r7, #0xC0
+    cmp.w32 r8, r12
+    b.ne .ud_bad
+    andi.w32 r3, r3, #0x1F
+    andi.w32 r7, r7, #0x3F
+    shli.w32 r3, r3, #6
+    orr.w32.wrap r0, r3, r7
+    mov.s r1, r5
+    ret
+
+.ud_3:
+    addi.w64 r5, r2, #3
+    cmp.w64 r5, r1
+    b.hi .ud_bad
+    addi.w64 r6, r2, #1
+    ldbit.ux.w8 r7, [r0, r6, <<#3]
+    andi.w32 r8, r7, #0xC0
+    cmp.w32 r8, r12
+    b.ne .ud_bad
+    addi.w64 r6, r2, #2
+    ldbit.ux.w8 r9, [r0, r6, <<#3]
+    andi.w32 r10, r9, #0xC0
+    cmp.w32 r10, r12
+    b.ne .ud_bad
+    andi.w32 r3, r3, #0x0F
+    andi.w32 r7, r7, #0x3F
+    andi.w32 r9, r9, #0x3F
+    shli.w32 r3, r3, #12
+    shli.w32 r7, r7, #6
+    orr.w32.wrap r0, r3, r7
+    orr.w32.wrap r0, r0, r9
+    ; Reject overlong < 0x800 and UTF-16 surrogates 0xD800..0xDFFF
+    movi32 r10, #0x800
+    cmp.w32 r0, r10
+    b.lo .ud_bad
+    movi32 r10, #0xD800
+    cmp.w32 r0, r10
+    b.lo .ud_3ok
+    movi32 r10, #0xDFFF
+    cmp.w32 r0, r10
+    b.ls .ud_bad
+.ud_3ok:
+    mov.s r1, r5
+    ret
+
+.ud_bad:
+    movi r0, #-1
+    mov.s r1, r2
+    ret
+
+; std_utf8_encode(r0 = codepoint, r1 = out_cap) -> r0 = bytes_written (0 if invalid)
+std_utf8_encode:
+    movi r12, #0x80
+    cmp.w64 r0, r12
+    b.hs .ue_2
+    stbit.w8 r0, [r1, #0]
+    movi r0, #1
+    ret
+.ue_2:
+    movi32 r2, #0x800
+    cmp.w64 r0, r2
+    b.hs .ue_3
+    shri.w32 r3, r0, #6
+    orri.w32 r3, r3, #0xC0
+    stbit.w8 r3, [r1, #0]
+    andi.w32 r4, r0, #0x3F
+    orri.w32 r4, r4, #0x80
+    stbit.w8 r4, [r1, #8]
+    movi r0, #2
+    ret
+.ue_3:
+    movi32 r2, #0x10000
+    cmp.w64 r0, r2
+    b.hs .ue_4
+    movi32 r2, #0xD800
+    cmp.w64 r0, r2
+    b.lo .ue_3ok
+    movi32 r2, #0xDFFF
+    cmp.w64 r0, r2
+    b.hi .ue_3ok
+    mov.s r0, zr
+    ret
+.ue_3ok:
+    shri.w32 r3, r0, #12
+    orri.w32 r3, r3, #0xE0
+    stbit.w8 r3, [r1, #0]
+    shri.w32 r4, r0, #6
+    andi.w32 r4, r4, #0x3F
+    orri.w32 r4, r4, #0x80
+    stbit.w8 r4, [r1, #8]
+    andi.w32 r5, r0, #0x3F
+    orri.w32 r5, r5, #0x80
+    stbit.w8 r5, [r1, #16]
+    movi r0, #3
+    ret
+.ue_4:
+    movi32 r2, #0x10FFFF
+    cmp.w64 r0, r2
+    b.hi .ue_bad
+    shri.w32 r3, r0, #18
+    orri.w32 r3, r3, #0xF0
+    stbit.w8 r3, [r1, #0]
+    shri.w32 r4, r0, #12
+    andi.w32 r4, r4, #0x3F
+    orri.w32 r4, r4, #0x80
+    stbit.w8 r4, [r1, #8]
+    shri.w32 r5, r0, #6
+    andi.w32 r5, r5, #0x3F
+    orri.w32 r5, r5, #0x80
+    stbit.w8 r5, [r1, #16]
+    andi.w32 r6, r0, #0x3F
+    orri.w32 r6, r6, #0x80
+    stbit.w8 r6, [r1, #24]
+    movi r0, #4
+    ret
+.ue_bad:
+    mov.s r0, zr
+    ret
+
+; std_utf8_validate(r0 = cap, r1 = byte_len) -> r0 = 1 if valid UTF-8 else 0
+std_utf8_validate:
+    enter #0, #4
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, zr
+.uv_loop:
+    cmp.w64 r18, r17
+    b.hs .uv_ok
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, r18
+    call std_utf8_decode_next
+    cmpi.w64 r0, #0
+    b.lt .uv_bad
+    mov.s r18, r1
+    b .uv_loop
+.uv_ok:
+    movi r0, #1
+    leave #0, #4
+    ret
+.uv_bad:
+    mov.s r0, zr
+    leave #0, #4
+    ret
+
+; std_utf8_char_count(r0 = cap, r1 = byte_len) -> r0 = codepoint count (-1 if invalid)
+std_utf8_char_count:
+    enter #0, #4
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, zr
+    mov.s r19, zr
+.uc_loop:
+    cmp.w64 r18, r17
+    b.hs .uc_ok
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, r18
+    call std_utf8_decode_next
+    cmpi.w64 r0, #0
+    b.lt .uc_bad
+    mov.s r18, r1
+    addi.w64 r19, r19, #1
+    b .uc_loop
+.uc_ok:
+    mov.s r0, r19
+    leave #0, #4
+    ret
+.uc_bad:
+    movi r0, #-1
+    leave #0, #4
+    ret

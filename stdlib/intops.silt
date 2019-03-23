@@ -1,0 +1,142 @@
+; Standard library: integer math, bit utilities, FNV-1a, and IEEE CRC32.
+
+.global std_int_gcd
+.global std_int_isqrt
+.global std_int_modpow
+.global std_int_clamp_u64
+.global std_int_popcnt64
+.global std_int_fnv1a64
+.global std_int_crc32
+
+.text
+
+; std_int_gcd(r0 = a, r1 = b) -> r0 = gcd(a, b)
+std_int_gcd:
+.gcd_loop:
+    cbz r1, .gcd_done
+    urem.w64.wrap r2, r0, r1
+    mov.s r0, r1
+    mov.s r1, r2
+    b .gcd_loop
+.gcd_done:
+    ret
+
+; std_int_isqrt(r0 = n) -> r0 = floor(sqrt(n)) via binary digit-by-digit method
+std_int_isqrt:
+    cbz r0, .sq_zero
+    mov.s r1, r0     ; rem
+    mov.s r0, zr     ; res
+    movi r2, #1
+    shli.w64 r2, r2, #62 ; bit = 1 << 62
+.sq_adj:
+    cmp.w64 r2, r1
+    b.ls .sq_loop
+    shri.w64 r2, r2, #2
+    b .sq_adj
+.sq_loop:
+    cbz r2, .sq_done
+    add.w64.wrap r3, r0, r2
+    cmp.w64 r1, r3
+    b.lo .sq_no
+    sub.w64.wrap r1, r1, r3
+    shri.w64 r0, r0, #1
+    add.w64.wrap r0, r0, r2
+    b .sq_next
+.sq_no:
+    shri.w64 r0, r0, #1
+.sq_next:
+    shri.w64 r2, r2, #2
+    b .sq_loop
+.sq_zero:
+    mov.s r0, zr
+.sq_done:
+    ret
+
+; std_int_modpow(r0 = base, r1 = exp, r2 = mod) -> r0 = (base^exp) % mod
+std_int_modpow:
+    cmpi.w64 r2, #1
+    b.hi .mp_go
+    mov.s r0, zr
+    ret
+.mp_go:
+    movi r3, #1      ; res = 1
+    urem.w64.wrap r0, r0, r2
+.mp_loop:
+    cbz r1, .mp_done
+    andi.w64 r4, r1, #1
+    cbz r4, .mp_sq
+    mul.w64.wrap r3, r3, r0
+    urem.w64.wrap r3, r3, r2
+.mp_sq:
+    mul.w64.wrap r0, r0, r0
+    urem.w64.wrap r0, r0, r2
+    shri.w64 r1, r1, #1
+    b .mp_loop
+.mp_done:
+    mov.s r0, r3
+    ret
+
+; std_int_clamp_u64(r0 = x, r1 = lo, r2 = hi) -> r0
+std_int_clamp_u64:
+    cmp.w64 r0, r1
+    b.hs .cl_hi
+    mov.s r0, r1
+.cl_hi:
+    cmp.w64 r0, r2
+    b.ls .cl_done
+    mov.s r0, r2
+.cl_done:
+    ret
+
+; std_int_popcnt64(r0 = x) -> r0 = popcount(x)
+std_int_popcnt64:
+    popcnt.w64 r0, r0
+    ret
+
+; std_int_fnv1a64(r0 = bytes_cap, r1 = len) -> r0 = 64-bit FNV-1a hash
+std_int_fnv1a64:
+    ; 64-bit FNV-1a offset basis 0xcbf29ce484222325
+    movz r2, #0x2325, lsl #0
+    movk r2, #0x8422, lsl #16
+    movk r2, #0x9ce4, lsl #32
+    movk r2, #0xcbf2, lsl #48
+    movz r3, #0x01b3, lsl #0
+    movk r3, #0x0100, lsl #32 ; FNV prime 0x00000100000001b3
+    mov.s r4, zr
+.fnv_loop:
+    cmp.w64 r4, r1
+    b.hs .fnv_done
+    ldbit.ux.w8 r5, [r0, r4, <<#3]
+    eor.w64.wrap r2, r2, r5
+    mul.w64.wrap r2, r2, r3
+    addi.w64 r4, r4, #1
+    b .fnv_loop
+.fnv_done:
+    mov.s r0, r2
+    ret
+
+; std_int_crc32(r0 = bytes_cap, r1 = len) -> r0 = IEEE CRC32
+std_int_crc32:
+    movi32 r2, #0xFFFFFFFF
+    movi32 r6, #0xEDB88320
+    mov.s r3, zr
+.sc_byte:
+    cmp.w64 r3, r1
+    b.hs .sc_done
+    ldbit.ux.w8 r4, [r0, r3, <<#3]
+    eor.w32.wrap r2, r2, r4
+    movi r5, #8
+.sc_bit:
+    andi.w32 r7, r2, #1
+    shri.w32 r2, r2, #1
+    cbz r7, .sc_nextb
+    eor.w32.wrap r2, r2, r6
+.sc_nextb:
+    subi.w32 r5, r5, #1
+    cbnz r5, .sc_bit
+    addi.w64 r3, r3, #1
+    b .sc_byte
+.sc_done:
+    movi32 r7, #0xFFFFFFFF
+    eor.w32.wrap r0, r2, r7
+    ret
