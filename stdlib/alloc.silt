@@ -1,0 +1,73 @@
+; Standard library: capability-sliced bit-addressed slab/arena allocator.
+; Arena struct (192 bits = 24 bytes):
+;   +0   bits: backing_cap (BitCap)
+;   +64  bits: cap_bits (u64)
+;   +128 bits: used_bits (u64)
+
+.global std_arena_new
+.global std_arena_free
+.global std_arena_reset
+.global std_arena_alloc_bits
+.global std_arena_alloc_bytes
+.global std_arena_used_bits
+
+.text
+
+; std_arena_new(r0 = total_bits) -> r0 = Arena cap
+std_arena_new:
+    enter #0, #2
+    mov.s r16, r0
+    movi r0, #192
+    heap.alloc r17, r0
+    heap.alloc r18, r16
+    stcap r18, [r17, #0]
+    stbit.w64 r16, [r17, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r17, #128]
+    mov.s r0, r17
+    leave #0, #2
+    ret
+
+std_arena_free:
+    ldcap r1, [r0, #0]
+    heap.free r1
+    heap.free r0
+    ret
+
+std_arena_reset:
+    mov.s r1, zr
+    stbit.l.w64 r1, [r0, #128]
+    ret
+
+std_arena_used_bits:
+    ldbit.l.w64 r0, [r0, #128]
+    ret
+
+; std_arena_alloc_bits(r0 = arena_cap, r1 = nbits, r2 = align_bits) -> r0 = sliced BitCap (0 on OOM)
+std_arena_alloc_bits:
+    ldbit.l.w64 r3, [r0, #128] ; used
+    cmpi.w64 r2, #1
+    b.ls .saa_aligned
+    subi.w64 r4, r2, #1
+    add.w64.wrap r3, r3, r4
+    not.w64 r4, r4
+    and.w64.wrap r3, r3, r4
+.saa_aligned:
+    add.w64.wrap r5, r3, r1
+    ldbit.u.w64 r6, [r0, #64] ; cap_bits
+    cmp.w64 r5, r6
+    b.hi .saa_oom
+    stbit.l.w64 r5, [r0, #128]
+    ldcap r7, [r0, #0]
+    cap.off r7, r7, r3
+    cap.slice r0, r7, r1
+    ret
+.saa_oom:
+    mov.s r0, zr
+    ret
+
+; std_arena_alloc_bytes(r0 = arena_cap, r1 = nbytes, r2 = align_bytes) -> r0 = sliced BitCap (0 on OOM)
+std_arena_alloc_bytes:
+    shli.w64 r1, r1, #3
+    shli.w64 r2, r2, #3
+    b std_arena_alloc_bits

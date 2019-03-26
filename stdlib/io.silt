@@ -1,0 +1,119 @@
+; Standard library: capability-checked stdio, formatting output, CLI args, and file helpers.
+
+.global std_io_write_bytes
+.global std_io_write_cstr
+.global std_io_write_u64
+.global std_io_argc
+.global std_io_argv
+.global std_io_read_file
+.global std_io_write_file
+
+.extern std_buf_new
+.extern std_buf_push_bytes
+.extern std_fmt_u64
+
+.text
+
+; std_io_write_bytes(r0 = fd, r1 = cap, r2 = len) -> r0 = bytes written
+std_io_write_bytes:
+    hostcall #1
+    ret
+
+; std_io_write_cstr(r0 = fd, r1 = cstr_cap)
+std_io_write_cstr:
+    mov.s r2, zr
+.iwc_len:
+    ldbit.ux.w8 r3, [r1, r2, <<#3]
+    cbz r3, .iwc_go
+    addi.w64 r2, r2, #1
+    b .iwc_len
+.iwc_go:
+    cbz r2, .iwc_done
+    hostcall #1
+.iwc_done:
+    ret
+
+; std_io_write_u64(r0 = fd, r1 = val)
+std_io_write_u64:
+    enter #0, #2
+    mov.s r16, r0
+    movi r2, #256
+    stack.alloc r17, r2
+    mov.s r0, r1
+    mov.s r1, r17
+    call std_fmt_u64
+    mov.s r2, r0
+    mov.s r1, r17
+    mov.s r0, r16
+    hostcall #1
+    leave #0, #2
+    ret
+
+; std_io_argc() -> r0 = argc
+std_io_argc:
+    hostcall #6
+    ret
+
+; std_io_argv(r0 = idx, r1 = dst_cap, r2 = max_len) -> r0 = len
+std_io_argv:
+    hostcall #7
+    ret
+
+; std_io_read_file(r0 = path_cap, r1 = path_len) -> r0 = StdByteBuf cap
+std_io_read_file:
+    enter #0, #4
+    mov.s r2, zr
+    hostcall #3 ; open RO
+    mov.s r16, r0 ; fd
+    movi r0, #1024
+    call std_buf_new
+    mov.s r17, r0 ; buf
+    movi r0, #32768 ; 4096 bytes
+    stack.alloc r18, r0
+.irf_loop:
+    mov.s r0, r16
+    mov.s r1, r18
+    movi r2, #4096
+    hostcall #2
+    cbz r0, .irf_done
+    mov.s r2, r0
+    mov.s r0, r17
+    mov.s r1, r18
+    call std_buf_push_bytes
+    b .irf_loop
+.irf_done:
+    mov.s r0, r16
+    hostcall #4
+    mov.s r0, r17
+    leave #0, #4
+    ret
+
+; std_io_write_file(r0 = path_cap, r1 = path_len, r2 = data_cap, r3 = data_len)
+std_io_write_file:
+    enter #0, #4
+    mov.s r16, r2
+    mov.s r17, r3
+    movi r2, #7 ; write|create|trunc
+    hostcall #3
+    mov.s r18, r0
+    mov.s r19, zr
+.iwf_loop:
+    cmp.w64 r19, r17
+    b.hs .iwf_done
+    sub.w64.wrap r2, r17, r19
+    movi r3, #16384
+    cmp.w64 r2, r3
+    b.ls .iwf_go
+    mov.s r2, r3
+.iwf_go:
+    shli.w64 r4, r19, #3
+    cap.off r1, r16, r4
+    mov.s r0, r18
+    hostcall #1
+    add.w64.wrap r19, r19, r0
+    b .iwf_loop
+.iwf_done:
+    mov.s r0, r18
+    hostcall #4
+    leave #0, #4
+    ret
