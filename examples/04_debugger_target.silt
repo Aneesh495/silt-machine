@@ -1,0 +1,68 @@
+; Example 04: Interactive Bit-Level Debugger & Watchpoint Target
+; Designed for `silt debug` and `scripts/debugger_demo.sh`.
+; Exercises nested stack frames, odd-bit counter mutation in bit-memory,
+; register provenance, and source-mapped single stepping.
+
+.global _start
+.global compute_step
+.global mutate_bits
+
+.rodata
+msg_dbg: .asciz "DEBUGGER_TARGET_OK\n"
+
+.text
+
+mutate_bits:
+    enter #0, #2
+    mov.s r16, r0 ; buf_cap
+    mov.s r17, r1 ; iter
+    ; Store 5-bit status tag at bit offset 3
+    andi.w32 r2, r17, #31
+    stbit.w5 r2, [r16, #3]
+    ; Store 11-bit counter shifted across byte boundary at bit offset 11
+    mul.w32.wrap r3, r17, r17
+    stbit.w11 r3, [r16, #11]
+    ldbit.u.w11 r0, [r16, #11]
+    leave #0, #2
+    ret
+
+compute_step:
+    enter #0, #3
+    mov.s r16, r0 ; buf
+    mov.s r17, r1 ; n
+    mov.s r18, zr ; acc
+    movi r19, #1 ; i
+.cs_loop:
+    cmp.w64 r19, r17
+    b.hi .cs_done
+    mov.s r0, r16
+    mov.s r1, r19
+    call mutate_bits
+    add.w64.wrap r18, r18, r0
+    addi.w64 r19, r19, #1
+    b .cs_loop
+.cs_done:
+    mov.s r0, r18
+    leave #0, #3
+    ret
+
+_start:
+    movi r0, #64
+    heap.alloc r16, r0
+    mov.s r0, r16
+    movi r1, #6
+    call compute_step
+    ; sum_{i=1..6} i^2 = 1 + 4 + 9 + 16 + 25 + 36 = 91
+    cmpi.w64 r0, #91
+    b.ne .fail
+    heap.free r16
+    adr r1, msg_dbg
+    movi r2, #19
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt

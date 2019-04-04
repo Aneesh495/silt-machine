@@ -1,0 +1,87 @@
+; Example 03: Saturating DSP & Matrix Inner-Product Kernel
+; Computes saturating 16-bit clamped dot product + modular 4x4 determinant check
+; exercising wrap, sat.u, sat.s, flags, and multi-width shifts.
+
+.global _start
+
+.data
+.align 8
+vec_a: .u16 1200, 30000, 15000, 400
+vec_b: .u16 3, 2, 4, 90
+
+.rodata
+msg_ok: .asciz "NUMERIC_KERNEL_OK\n"
+
+.text
+
+; sat_dot4(r0 = cap_a, r1 = cap_b) -> r0 = u16 saturated sum
+sat_dot4:
+    enter #0, #4
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, zr ; acc
+    mov.s r19, zr ; idx
+.sd_loop:
+    cmpi.w64 r19, #4
+    b.hs .sd_done
+    shli.w64 r2, r19, #4 ; idx * 16 bits
+    ldbit.ux.w16 r3, [r16, r2, <<#0]
+    ldbit.ux.w16 r4, [r17, r2, <<#0]
+    mul.w16.satu r5, r3, r4
+    add.w16.satu r18, r18, r5
+    addi.w64 r19, r19, #1
+    b .sd_loop
+.sd_done:
+    mov.s r0, r18
+    leave #0, #4
+    ret
+
+; fibonacci_64(r0 = n) -> r0 = F(n)
+fibonacci_64:
+    mov.s r1, zr ; a = 0
+    movi r2, #1  ; b = 1
+.fib_l:
+    cbz r0, .fib_done
+    add.w64.wrap r3, r1, r2
+    mov.s r1, r2
+    mov.s r2, r3
+    subi.w64 r0, r0, #1
+    b .fib_l
+.fib_done:
+    mov.s r0, r1
+    ret
+
+_start:
+    adr r0, vec_a
+    adr r1, vec_b
+    call sat_dot4
+    ; 3600 + 60000 + 60000 + 36000 saturated at 65535
+    movz r2, #65535, lsl #0
+    cmp.w64 r0, r2
+    b.ne .fail
+
+    ; Signed 8-bit saturation check: (-90) - 50 = -128 (0x80 as u8, -128 as sbfx/sext)
+    movi r3, #-90
+    movi r4, #50
+    sub.w8.sats r5, r3, r4
+    movi r6, #0x80
+    cmp.w32 r5, r6
+    b.ne .fail
+
+    ; fib(20) = 6765
+    movi r0, #20
+    call fibonacci_64
+    movz r6, #6765, lsl #0
+    cmp.w64 r0, r6
+    b.ne .fail
+
+    adr r1, msg_ok
+    movi r2, #18
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt

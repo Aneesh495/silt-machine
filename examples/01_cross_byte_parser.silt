@@ -1,0 +1,110 @@
+; Example 01 (Integrated Walkthrough): Cross-Byte Bit-Packed Telemetry Frame Parser
+; Packs 3 frames of (3-bit version, 13-bit signed delta, 5-bit channel, 11-bit checksum)
+; starting at bit offset 3 (non-byte-aligned), then decodes every bitfield across byte
+; boundaries and verifies expected sums and checksums. Exits 0 and prints summary.
+
+.global _start
+
+.data
+.align 8
+bitstream:
+    .bits 3, 5      ; 3-bit leading pad
+    ; Frame 0 (32 bits starting at bit 3): ver=5 (3b), delta=-123 (13b), chan=17 (5b), tag=0x2A5 (11b)
+    .bits 3, 5
+    .bits 13, -123
+    .bits 5, 17
+    .bits 11, 0x2A5
+    ; Frame 1 (32 bits starting at bit 35): ver=2 (3b), delta=4000 (13b), chan=31 (5b), tag=0x7FE (11b)
+    .bits 3, 2
+    .bits 13, 4000
+    .bits 5, 31
+    .bits 11, 0x7FE
+    ; Frame 2 (32 bits starting at bit 67): ver=7 (3b), delta=-4096 (13b), chan=0 (5b), tag=0x011 (11b)
+    .bits 3, 7
+    .bits 13, -4096
+    .bits 5, 0
+    .bits 11, 0x011
+    .alignbits 8
+
+.rodata
+msg_ok: .asciz "CROSS_BYTE_PARSER_OK\n"
+
+.text
+
+; parse_frame(r0 = cap to stream, r1 = start_bit) -> r0 = (delta_sum_term), r1 = tag
+parse_frame:
+    enter #0, #4
+    mov.s r16, r0
+    mov.s r17, r1
+    ; ver (3b unsigned) at start_bit + 0
+    cap.off r18, r16, r17
+    ldbit.u.w3 r2, [r18, #0]
+    ; delta (13b signed) at start_bit + 3
+    ldbit.s.w13 r3, [r18, #3]
+    ; chan (5b unsigned) at start_bit + 16
+    ldbit.u.w5 r4, [r18, #16]
+    ; tag (11b unsigned) at start_bit + 21
+    ldbit.u.w11 r5, [r18, #21]
+
+    add.w64.wrap r0, r2, r3
+    add.w64.wrap r0, r0, r4
+    mov.s r1, r5
+    leave #0, #4
+    ret
+
+_start:
+    adr r16, bitstream
+    ; Frame 0 at bit 3: 5 + (-123) + 17 = -101, tag=0x2A5
+    mov.s r0, r16
+    movi r1, #3
+    call parse_frame
+    mov.s r17, r0
+    mov.s r18, r1
+    cmpi.w64 r17, #-101
+    b.ne .fail
+    movi r2, #0x2A5
+    cmp.w64 r18, r2
+    b.ne .fail
+
+    ; Frame 1 at bit 35: 2 + 4000 + 31 = 4033, tag=0x7FE
+    mov.s r0, r16
+    movi r1, #35
+    call parse_frame
+    movi r2, #4033
+    cmp.w64 r0, r2
+    b.ne .fail
+    movi r2, #0x7FE
+    cmp.w64 r1, r2
+    b.ne .fail
+
+    ; Frame 2 at bit 67: 7 + (-4096) + 0 = -4089, tag=0x011
+    mov.s r0, r16
+    movi r1, #67
+    call parse_frame
+    movi r2, #-4089
+    cmp.w64 r0, r2
+    b.ne .fail
+    cmpi.w64 r1, #0x011
+    b.ne .fail
+
+    ; Also verify cross-byte runtime write/read roundtrip in heap buffer
+    movi r0, #160
+    heap.alloc r19, r0
+    movi r2, #0x1555
+    stbit.w13 r2, [r19, #13]
+    ldbit.s.w13 r3, [r19, #13]
+    movi r4, #-2731 ; 0x1555 sign-extended from 13 bits = 5461 - 8192 = -2731
+    cmp.w64 r3, r4
+    b.ne .fail
+    heap.free r19
+
+    adr r1, msg_ok
+    movi r2, #21
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt
