@@ -770,7 +770,21 @@ impl<'a> LineParser<'a> {
                 return fixed(Instruction::CapOffI { rd, base, bit_off });
             }
             "cap.slice" => return self.parse_r3_fixed(|rd, base, len_bits| Instruction::CapSlice { rd, base, len_bits }, sp),
-            "cap.perms" => return self.parse_r3_fixed(|rd, base, perms_reg| Instruction::CapPerms { rd, base, perms_reg }, sp),
+            "cap.perms" => {
+                let rd = self.expect_reg()?;
+                self.expect_comma()?;
+                let base = self.expect_reg()?;
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                    self.pos += 1;
+                    let perms_reg = self.expect_reg()?;
+                    return fixed(Instruction::CapPerms { rd, base, perms_reg });
+                }
+                return fixed(Instruction::CapQuery {
+                    kind: CapQueryKind::Perms,
+                    rd,
+                    base,
+                });
+            }
             "stack.alloc" => return self.parse_r2_compact(|rd, bits_reg| Instruction::StackAlloc { rd, bits_reg }, sp),
             "heap.alloc" => return self.parse_r2_compact(|rd, bits_reg| Instruction::HeapAlloc { rd, bits_reg }, sp),
             "heap.free" => {
