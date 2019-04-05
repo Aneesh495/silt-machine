@@ -1,0 +1,138 @@
+; Example 06 (G11 Universal Expressiveness #1): Universal Brainfuck VM in Silt
+; Precomputes balanced `[` / `]` jump targets and executes a non-trivial BF program
+; computing and printing "SILT-BF!\n" cleanly within bounded steps on Ref/Opt VMs & A64.
+
+.global _start
+
+.rodata
+; BF program generating "SILT-BF!\n":
+; Uses cell loops cleanly:
+; cell0=83 ('S'), cell1=73 ('I'), cell2=76 ('L'), cell3=84 ('T'), '-'=45, 'B'=66, 'F'=70, '!'=33, '\n'=10
+bf_prog:
+    .asciz "++++++++[>++++++++++<-]>+++.----------.+++.++++++++.>+++++++++[>+++++<-]>.>++++++++[>++++++++<-]>++.++++.>++++++[>+++++<-]>+++.>++++++++++."
+
+.text
+
+_start:
+    ; Measure bf_prog len
+    adr r16, bf_prog
+    mov.s r17, zr
+.len_l:
+    ldbit.ux.w8 r0, [r16, r17, <<#3]
+    cbz r0, .len_done
+    addi.w64 r17, r17, #1
+    b .len_l
+.len_done:
+    ; Allocate jump table (len * 4 bytes), bracket stack, 1-byte output slot, and 256-byte BF tape
+    shli.w64 r0, r17, #5 ; len * 32 bits
+    heap.alloc r18, r0   ; jtab
+    heap.alloc r19, r0   ; stack (len * u32)
+    movi r0, #2048       ; 256-byte BF tape
+    heap.alloc r20, r0
+    movi r0, #16
+    heap.alloc r21, r0   ; 1-byte hostcall write buf
+
+    ; Pass 1: match `[` and `]`
+    mov.s r22, zr ; sp = 0
+    mov.s r23, zr ; i = 0
+.pass1:
+    cmp.w64 r23, r17
+    b.hs .run_bf
+    ldbit.ux.w8 r2, [r16, r23, <<#3]
+    cmpi.w32 r2, #'['
+    b.ne .chk_close
+    shli.w64 r3, r22, #5
+    stbit.x.w32 r23, [r19, r3, <<#0]
+    addi.w64 r22, r22, #1
+    b .p1_next
+.chk_close:
+    cmpi.w32 r2, #']'
+    b.ne .p1_next
+    cbz r22, .fail
+    subi.w64 r22, r22, #1
+    shli.w64 r3, r22, #5
+    ldbit.ux.w32 r4, [r19, r3, <<#0] ; matching '['
+    ; jtab[open] = close, jtab[close] = open
+    shli.w64 r5, r4, #5
+    stbit.x.w32 r23, [r18, r5, <<#0]
+    shli.w64 r6, r23, #5
+    stbit.x.w32 r4, [r18, r6, <<#0]
+.p1_next:
+    addi.w64 r23, r23, #1
+    b .pass1
+
+.run_bf:
+    cbnz r22, .fail
+    mov.s r23, zr ; pc
+    mov.s r24, zr ; dp
+.bf_step:
+    cmp.w64 r23, r17
+    b.hs .bf_done
+    ldbit.ux.w8 r2, [r16, r23, <<#3]
+    cmpi.w32 r2, #'>'
+    b.eq .op_gt
+    cmpi.w32 r2, #'<'
+    b.eq .op_lt
+    cmpi.w32 r2, #'+'
+    b.eq .op_plus
+    cmpi.w32 r2, #'-'
+    b.eq .op_minus
+    cmpi.w32 r2, #'.'
+    b.eq .op_dot
+    cmpi.w32 r2, #'['
+    b.eq .op_lb
+    cmpi.w32 r2, #']'
+    b.eq .op_rb
+    b .bf_next
+.op_gt:
+    addi.w64 r24, r24, #1
+    andi.w64 r24, r24, #255
+    b .bf_next
+.op_lt:
+    subi.w64 r24, r24, #1
+    andi.w64 r24, r24, #255
+    b .bf_next
+.op_plus:
+    ldbit.ux.w8 r3, [r20, r24, <<#3]
+    addi.w32 r3, r3, #1
+    stbit.x.w8 r3, [r20, r24, <<#3]
+    b .bf_next
+.op_minus:
+    ldbit.ux.w8 r3, [r20, r24, <<#3]
+    subi.w32 r3, r3, #1
+    stbit.x.w8 r3, [r20, r24, <<#3]
+    b .bf_next
+.op_dot:
+    ldbit.ux.w8 r3, [r20, r24, <<#3]
+    stbit.w8 r3, [r21, #0]
+    movi r0, #1
+    mov.s r1, r21
+    movi r2, #1
+    hostcall #1
+    b .bf_next
+.op_lb:
+    ldbit.ux.w8 r3, [r20, r24, <<#3]
+    cbnz r3, .bf_next
+    shli.w64 r4, r23, #5
+    ldbit.ux.w32 r23, [r18, r4, <<#0]
+    b .bf_next
+.op_rb:
+    ldbit.ux.w8 r3, [r20, r24, <<#3]
+    cbz r3, .bf_next
+    shli.w64 r4, r23, #5
+    ldbit.ux.w32 r23, [r18, r4, <<#0]
+.bf_next:
+    addi.w64 r23, r23, #1
+    b .bf_step
+
+.bf_done:
+    heap.free r18
+    heap.free r19
+    heap.free r20
+    heap.free r21
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt

@@ -1,0 +1,186 @@
+; Example 05: CLI Flag & Numeric Argument Processor (uses hostcalls #6/#7/#1)
+; Parses numeric/hex arguments from argv (or runs a self-check vector when invoked with argc <= 1),
+; computes min/max/sum, and writes structured output via capability-checked hostcalls.
+
+.global _start
+
+.rodata
+msg_pre:  .asciz "CLI_TOOL_SUM="
+msg_nl:   .asciz "\n"
+default1: .asciz "100"
+default2: .asciz "0x2A"
+default3: .asciz "-12"
+
+.text
+
+parse_arg_i64:
+    mov.s r3, zr ; pos
+    mov.s r4, zr ; neg
+    cbz r1, .pa_fail
+    ldbit.ux.w8 r5, [r0, r3, <<#3]
+    cmpi.w32 r5, #'-'
+    b.ne .pa_chk_hex
+    movi r4, #1
+    addi.w64 r3, r3, #1
+    cmp.w64 r3, r1
+    b.hs .pa_fail
+.pa_chk_hex:
+    addi.w64 r6, r3, #2
+    cmp.w64 r6, r1
+    b.hi .pa_dec
+    ldbit.ux.w8 r7, [r0, r3, <<#3]
+    cmpi.w32 r7, #'0'
+    b.ne .pa_dec
+    addi.w64 r8, r3, #1
+    ldbit.ux.w8 r7, [r0, r8, <<#3]
+    cmpi.w32 r7, #'x'
+    b.eq .pa_hex
+    cmpi.w32 r7, #'X'
+    b.ne .pa_dec
+.pa_hex:
+    mov.s r3, r6
+    mov.s r9, zr
+.pa_hloop:
+    cmp.w64 r3, r1
+    b.hs .pa_done
+    ldbit.ux.w8 r7, [r0, r3, <<#3]
+    cmpi.w32 r7, #'9'
+    b.hi .pa_hu
+    subi.w32 r7, r7, #'0'
+    b .pa_hadd
+.pa_hu:
+    cmpi.w32 r7, #'F'
+    b.hi .pa_hl
+    subi.w32 r7, r7, #55
+    b .pa_hadd
+.pa_hl:
+    subi.w32 r7, r7, #87
+.pa_hadd:
+    shli.w64 r9, r9, #4
+    orr.w64.wrap r9, r9, r7
+    addi.w64 r3, r3, #1
+    b .pa_hloop
+.pa_dec:
+    mov.s r9, zr
+    movi r10, #10
+.pa_dloop:
+    cmp.w64 r3, r1
+    b.hs .pa_done
+    ldbit.ux.w8 r7, [r0, r3, <<#3]
+    cmpi.w32 r7, #'0'
+    b.lo .pa_fail
+    cmpi.w32 r7, #'9'
+    b.hi .pa_fail
+    subi.w32 r7, r7, #'0'
+    mul.w64.wrap r9, r9, r10
+    add.w64.wrap r9, r9, r7
+    addi.w64 r3, r3, #1
+    b .pa_dloop
+.pa_done:
+    cbz r4, .pa_ret
+    neg.wrap.w64 r9, r9
+.pa_ret:
+    movi r0, #1
+    mov.s r1, r9
+    ret
+.pa_fail:
+    mov.s r0, zr
+    mov.s r1, zr
+    ret
+
+print_u64:
+    enter #0, #2
+    mov.s r16, r0
+    movi r0, #256
+    stack.alloc r17, r0
+    movi r1, #31
+    movi r2, #10
+    cbnz r16, .pru_l
+    movi r3, #'0'
+    stbit.x.w8 r3, [r17, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pru_e
+.pru_l:
+    cbz r16, .pru_e
+    urem.w64.wrap r3, r16, r2
+    udiv.w64.wrap r16, r16, r2
+    addi.w32 r3, r3, #'0'
+    stbit.x.w8 r3, [r17, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pru_l
+.pru_e:
+    addi.w64 r1, r1, #1
+    shli.w64 r4, r1, #3
+    mov.s r6, r1
+    cap.off r1, r17, r4
+    movi r5, #32
+    sub.w64.wrap r2, r5, r6
+    movi r0, #1
+    hostcall #1
+    leave #0, #2
+    ret
+
+_start:
+    hostcall #6 ; argc
+    mov.s r16, r0
+    mov.s r17, zr ; sum
+    cmpi.w64 r16, #2
+    b.hs .from_argv
+
+    ; Default mode: 100 + 0x2A + (-12) = 130
+    adr r0, default1
+    movi r1, #3
+    call parse_arg_i64
+    add.w64.wrap r17, r17, r1
+    adr r0, default2
+    movi r1, #4
+    call parse_arg_i64
+    add.w64.wrap r17, r17, r1
+    adr r0, default3
+    movi r1, #3
+    call parse_arg_i64
+    add.w64.wrap r17, r17, r1
+    cmpi.w64 r17, #127
+    b.lt .fail
+    movi r0, #130
+    cmp.w64 r17, r0
+    b.ne .fail
+    b .emit
+
+.from_argv:
+    movi r18, #512
+    stack.alloc r19, r18
+    movi r20, #1
+.av_loop:
+    cmp.w64 r20, r16
+    b.hs .emit
+    mov.s r0, r20
+    mov.s r1, r19
+    movi r2, #64
+    hostcall #7
+    mov.s r1, r0
+    mov.s r0, r19
+    call parse_arg_i64
+    cbz r0, .av_next
+    add.w64.wrap r17, r17, r1
+.av_next:
+    addi.w64 r20, r20, #1
+    b .av_loop
+
+.emit:
+    adr r1, msg_pre
+    movi r2, #13
+    movi r0, #1
+    hostcall #1
+    mov.s r0, r17
+    call print_u64
+    adr r1, msg_nl
+    movi r2, #1
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt
