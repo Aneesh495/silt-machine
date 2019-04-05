@@ -1,0 +1,37 @@
+; Example 08b: Multi-Module Linked Main Binary (links against 08_multi_module_lib.silt)
+
+.global _start
+.extern mm_ring_sum
+.extern mm_secret_seed
+
+.rodata
+msg_ok: .asciz "MULTI_MODULE_OK\n"
+
+.text
+_start:
+    adr r16, mm_secret_seed
+    ldbit.u.w9 r17, [r16, #0]
+    ldbit.u.w7 r18, [r16, #9]
+    movi r0, #311
+    cmp.w64 r17, r0
+    b.ne .fail
+    cmpi.w64 r18, #45
+    b.ne .fail
+
+    movi r0, #1
+    movi r1, #5
+    call mm_ring_sum
+    ; 1^2 + 2^2 + 3^2 + 4^2 + 5^2 = 55
+    cmpi.w64 r0, #55
+    b.ne .fail
+
+    adr r1, msg_ok
+    movi r2, #16
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt
