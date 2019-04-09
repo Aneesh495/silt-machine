@@ -1,0 +1,145 @@
+; Example 10: Variable-Length Prefix-Free Huffman Bitstream Encoder & Decoder
+; Encodes message "ABRACADABRA" using a canonical Huffman codebook:
+;   'A' (0, len 1)
+;   'B' (10, len 2)
+;   'R' (110, len 3)
+;   'C' (1110, len 4)
+;   'D' (1111, len 4)
+; Total = 5*1 + 2*2 + 2*3 + 1*4 + 1*4 = 23 bits (under 3 bytes for 11 ASCII chars!),
+; then decodes bit-by-bit across byte boundaries and verifies "ABRACADABRA".
+
+.global _start
+
+.rodata
+plain:   .ascii "ABRACADABRA"
+msg_ok:  .asciz "HUFFMAN_BITSTREAM_OK\n"
+
+.text
+
+; append_bits_msb(r0 = cap, r1 = bit_cursor, r2 = code, r3 = len) -> r0 = new_bit_cursor
+append_bits_msb:
+    mov.s r4, r3
+.abm_l:
+    cbz r4, .abm_done
+    subi.w64 r4, r4, #1
+    shr.w64.wrap r5, r2, r4
+    andi.w64 r5, r5, #1
+    stbit.x.w1 r5, [r0, r1, <<#0]
+    addi.w64 r1, r1, #1
+    b .abm_l
+.abm_done:
+    mov.s r0, r1
+    ret
+
+_start:
+    movi r0, #128
+    heap.alloc r16, r0 ; encoded bitstream
+    movi r0, #128
+    heap.alloc r17, r0 ; decoded buffer
+
+    adr r18, plain
+    mov.s r19, zr ; bit_cursor
+    mov.s r20, zr ; i = 0..11
+.huff_enc:
+    cmpi.w64 r20, #11
+    b.hs .huff_dec
+    ldbit.ux.w8 r4, [r18, r20, <<#3]
+    cmpi.w32 r4, #'A'
+    b.eq .ca
+    cmpi.w32 r4, #'B'
+    b.eq .cb
+    cmpi.w32 r4, #'R'
+    b.eq .cr
+    cmpi.w32 r4, #'C'
+    b.eq .cc
+    ; 'D': 0b1111, len 4
+    movi r2, #15
+    movi r3, #4
+    b .emit_c
+.ca:
+    mov.s r2, zr
+    movi r3, #1
+    b .emit_c
+.cb:
+    movi r2, #2
+    movi r3, #2
+    b .emit_c
+.cr:
+    movi r2, #6
+    movi r3, #3
+    b .emit_c
+.cc:
+    movi r2, #14
+    movi r3, #4
+.emit_c:
+    mov.s r0, r16
+    mov.s r1, r19
+    call append_bits_msb
+    mov.s r19, r0
+    addi.w64 r20, r20, #1
+    b .huff_enc
+
+.huff_dec:
+    ; Verify exact encoded bit length == 23 bits
+    cmpi.w64 r19, #23
+    b.ne .fail
+    mov.s r21, zr ; read cursor
+    mov.s r22, zr ; decoded byte count
+.dec_sym:
+    cmp.w64 r21, r19
+    b.hs .chk_plain
+    ldbit.ux.w1 r5, [r16, r21, <<#0]
+    addi.w64 r21, r21, #1
+    cbnz r5, .node1
+    movi r6, #'A'
+    b .emit_dec
+.node1:
+    ldbit.ux.w1 r5, [r16, r21, <<#0]
+    addi.w64 r21, r21, #1
+    cbnz r5, .node11
+    movi r6, #'B'
+    b .emit_dec
+.node11:
+    ldbit.ux.w1 r5, [r16, r21, <<#0]
+    addi.w64 r21, r21, #1
+    cbnz r5, .node111
+    movi r6, #'R'
+    b .emit_dec
+.node111:
+    ldbit.ux.w1 r5, [r16, r21, <<#0]
+    addi.w64 r21, r21, #1
+    movi r6, #'C'
+    cbz r5, .emit_dec
+    movi r6, #'D'
+.emit_dec:
+    stbit.x.w8 r6, [r17, r22, <<#3]
+    addi.w64 r22, r22, #1
+    b .dec_sym
+
+.chk_plain:
+    cmpi.w64 r22, #11
+    b.ne .fail
+    mov.s r20, zr
+.chk_l:
+    cmpi.w64 r20, #11
+    b.hs .pass
+    ldbit.ux.w8 r4, [r18, r20, <<#3]
+    ldbit.ux.w8 r5, [r17, r20, <<#3]
+    cmp.w32 r4, r5
+    b.ne .fail
+    addi.w64 r20, r20, #1
+    b .chk_l
+
+.pass:
+    heap.free r16
+    heap.free r17
+    adr r1, msg_ok
+    movi r2, #21
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt

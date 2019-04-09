@@ -1,0 +1,83 @@
+; Example 12: Capability Slab & Provenance Stress Workload
+; Allocates 100 capability-sliced heap buffers + alternating sub-slices of 5..64 bits,
+; verifies non-interference across bit-packed boundaries, frees half cleanly,
+; and confirms remaining slices retain intact payloads and permissions.
+
+.global _start
+
+.rodata
+msg_ok: .asciz "ALLOCATOR_STRESS_OK\n"
+
+.text
+
+_start:
+    movi r0, #6400 ; table of 100 * 64-bit capability handles
+    heap.alloc r16, r0
+
+    ; Allocate 100 regions of (32 + (i & 31)) bits, store deterministic pattern
+    mov.s r17, zr
+.al_loop:
+    cmpi.w64 r17, #100
+    b.hs .al_verify
+    andi.w64 r1, r17, #31
+    addi.w64 r1, r1, #32
+    heap.alloc r18, r1
+    ; Restrict to READ | WRITE (3) via cap.perms after slicing
+    cap.slice r18, r18, r1
+    movi r2, #3
+    cap.perms r18, r18, r2
+    movi r3, #0x1337
+    add.w64.wrap r4, r3, r17
+    stbit.w17 r4, [r18, #7] ; write 17 bits at non-byte-aligned offset #7!
+    shli.w64 r5, r17, #6
+    cap.off r6, r16, r5
+    stcap r18, [r6, #0]
+    addi.w64 r17, r17, #1
+    b .al_loop
+
+.al_verify:
+    ; Free all even-indexed allocations (0, 2, ..., 98)
+    mov.s r17, zr
+.free_even:
+    cmpi.w64 r17, #100
+    b.hs .chk_odd
+    shli.w64 r5, r17, #6
+    cap.off r6, r16, r5
+    ldcap r18, [r6, #0]
+    heap.free r18
+    addi.w64 r17, r17, #2
+    b .free_even
+
+.chk_odd:
+    ; Verify all odd-indexed allocations still hold intact 17-bit values & query perms == 3
+    movi r17, #1
+.odd_loop:
+    cmpi.w64 r17, #100
+    b.hs .cleanup
+    shli.w64 r5, r17, #6
+    cap.off r6, r16, r5
+    ldcap r18, [r6, #0]
+    cap.perms r7, r18
+    cmpi.w64 r7, #3
+    b.ne .fail
+    ldbit.u.w17 r8, [r18, #7]
+    movi r3, #0x1337
+    add.w64.wrap r4, r3, r17
+    cmp.w64 r8, r4
+    b.ne .fail
+    heap.free r18
+    addi.w64 r17, r17, #2
+    b .odd_loop
+
+.cleanup:
+    heap.free r16
+    adr r1, msg_ok
+    movi r2, #20
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt
