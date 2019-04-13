@@ -165,7 +165,7 @@ impl OptimizedVm {
             .slots
             .get(self.ip)
             .map(|FastOp::Exec { pc, .. }| *pc)
-            .unwrap_or(0);
+            .unwrap_or(self.pc_to_slot.len() as u64);
         VmOutcome {
             stop,
             steps: self.steps,
