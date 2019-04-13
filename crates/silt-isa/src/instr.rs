@@ -31,7 +31,7 @@ pub enum AluImmOp {
 }
 
 /// Canonical instruction representation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
     // --- 16-bit compact class (tag 00) ---
     Nop,
