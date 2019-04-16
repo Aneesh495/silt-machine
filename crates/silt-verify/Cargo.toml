@@ -1,0 +1,14 @@
+[package]
+name = "silt-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Differential equivalence testing, mutation fuzzing, and semantic evidence auditing for Silt"
+
+[dependencies]
+silt-isa = { path = "../silt-isa" }
+silt-obj = { path = "../silt-obj" }
+silt-asm = { path = "../silt-asm" }
+silt-vm = { path = "../silt-vm" }
+silt-a64 = { path = "../silt-a64" }
+silt-dbg = { path = "../silt-dbg" }
