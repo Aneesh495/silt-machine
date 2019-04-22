@@ -9,6 +9,9 @@ use silt_dbg::{explore_code_size, profile_executable, Debugger};
 use silt_obj::{
     link_objects, sha256_hex, verify_executable_bytes, SiltExecutable, SiltObject,
 };
+use silt_verify::{
+    run_differential_suite, run_fuzz_campaign, verify_evidence_bundle, DiffConfig, FuzzConfig,
+};
 use silt_vm::{HostPolicy, OptimizedVm, ReferenceVm, StopReason, DEFAULT_FUEL};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -43,6 +46,9 @@ Usage:
   silt debug <input.sltx> [--script <cmds.txt>] [--fuel N] [-- <args...>]
   silt native <input.sltx> -o <out.elf> [--reloc] [--darwin-blob]
   silt verify <input.sltx|input.elf>
+  silt diff [--instructions N] [--programs N] [--native N] [--seed S]
+  silt fuzz [--iterations N] [--seed S] [--out <dir>]
+  silt verify-bundle <evidence_dir>
   silt profile <input.sltx> [-- <args...>]
   silt size <input.sltx>
   silt doctor"
@@ -58,6 +64,9 @@ fn dispatch(sub: &str, args: &[String]) -> Result<i64, String> {
         "debug" => cmd_debug(args),
         "native" => cmd_native(args),
         "verify" => cmd_verify(args),
+        "diff" => cmd_diff(args),
+        "fuzz" => cmd_fuzz(args),
+        "verify-bundle" => cmd_verify_bundle(args),
         "profile" => cmd_profile(args),
         "size" => cmd_size(args),
         "doctor" => cmd_doctor(),
@@ -479,5 +488,118 @@ fn cmd_doctor() -> Result<i64, String> {
     println!("silt-cli 0.1.0");
     println!("host: {} / {}", std::env::consts::OS, std::env::consts::ARCH);
     println!("silt_isa: {} v{}.{}", silt_isa::ISA_NAME, silt_isa::ISA_VERSION_MAJOR, silt_isa::ISA_VERSION_MINOR);
+    Ok(0)
+}
+
+fn cmd_diff(args: &[String]) -> Result<i64, String> {
+    let mut cfg = DiffConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--instructions" => {
+                i += 1;
+                cfg.instructions = args.get(i).ok_or("missing count after --instructions")?.parse().map_err(|_| "invalid count")?;
+            }
+            "--programs" => {
+                i += 1;
+                cfg.programs = args.get(i).ok_or("missing count after --programs")?.parse().map_err(|_| "invalid count")?;
+            }
+            "--native" => {
+                i += 1;
+                cfg.native_checks = args.get(i).ok_or("missing count after --native")?.parse().map_err(|_| "invalid count")?;
+            }
+            "--seed" => {
+                i += 1;
+                cfg.seed = args.get(i).ok_or("missing seed")?.parse().map_err(|_| "invalid seed")?;
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+        i += 1;
+    }
+    let rep = run_differential_suite(&cfg);
+    println!(
+        "DIFF REPORT: insns={} progs={} native={} (available={}) mismatches={}",
+        rep.instructions_checked,
+        rep.programs_checked,
+        rep.native_programs_checked,
+        rep.native_available,
+        rep.mismatches.len()
+    );
+    if !rep.mismatches.is_empty() {
+        for m in &rep.mismatches {
+            eprintln!("  MISMATCH: {m}");
+        }
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn cmd_fuzz(args: &[String]) -> Result<i64, String> {
+    let mut cfg = FuzzConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iterations" => {
+                i += 1;
+                cfg.iterations = args.get(i).ok_or("missing count")?.parse().map_err(|_| "invalid count")?;
+            }
+            "--seed" => {
+                i += 1;
+                cfg.seed = args.get(i).ok_or("missing seed")?.parse().map_err(|_| "invalid seed")?;
+            }
+            "--out" => {
+                i += 1;
+                cfg.artifact_dir = PathBuf::from(args.get(i).ok_or("missing dir after --out")?);
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+        i += 1;
+    }
+    let rep = run_fuzz_campaign(&cfg)?;
+    println!(
+        "FUZZ REPORT: iterations={} opcodes_discovered={} asm_valid={} container_rejects={} retained_seeds={} panics={} failures={}",
+        rep.iterations,
+        rep.decode_corpus_hits,
+        rep.asm_valid_programs,
+        rep.container_rejections,
+        rep.retained_seeds,
+        rep.panic_count,
+        rep.failures.len()
+    );
+    if rep.panic_count > 0 || !rep.failures.is_empty() {
+        for f in &rep.failures {
+            eprintln!("  FAIL: {f}");
+        }
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn cmd_verify_bundle(args: &[String]) -> Result<i64, String> {
+    let ev_dir = args.first().ok_or("verify-bundle requires <evidence_dir>")?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let rep = verify_evidence_bundle(std::path::Path::new(ev_dir), &exe)?;
+    println!(
+        "VERIFY-BUNDLE: dir={} required_files={} manifest_entries={} neg_controls={}",
+        rep.evidence_dir,
+        rep.required_files_present,
+        rep.manifest_entries_checked,
+        rep.negative_controls.len()
+    );
+    for nr in &rep.negative_controls {
+        println!(
+            "  [{}] {}: {}",
+            if nr.passed { "PASS" } else { "FAIL" },
+            nr.name,
+            nr.detail
+        );
+    }
+    if !rep.all_passed {
+        for e in &rep.errors {
+            eprintln!("  ERROR: {e}");
+        }
+        return Ok(1);
+    }
+    println!("VERIFY-BUNDLE PASSED");
     Ok(0)
 }

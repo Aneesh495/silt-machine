@@ -15,3 +15,4 @@ silt-asm = { path = "../silt-asm" }
 silt-vm = { path = "../silt-vm" }
 silt-dbg = { path = "../silt-dbg" }
 silt-a64 = { path = "../silt-a64" }
+silt-verify = { path = "../silt-verify" }
