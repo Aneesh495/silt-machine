@@ -1,0 +1,24 @@
+digraph BitPackingSavings {
+    rankdir=LR;
+    node [shape=record, fontname="Helvetica", fontsize=11, style=filled, fillcolor="#F7FAFC", color="#2D3748"];
+    edge [fontname="Helvetica", fontsize=10, color="#4A5568"];
+
+    subgraph cluster_isa {
+        label="Instruction Stream Code Density";
+        style=dashed;
+        color="#4A5568";
+        Fixed32 [label="Fixed 32-bit ISA\n4 bytes x N insns\nstdlib_full: 5,268 B\nex10_huffman: 392 B", fillcolor="#FED7D7"];
+        Silt1 [label="Silt-1 Mixed-Width\n16b (wtag=00) + 32b (01) + 48b (10)\nstdlib_full: 4,494 B (-14.69%)\nex10_huffman: 308 B (-21.43%)", fillcolor="#C6F6D5"];
+    }
+
+    subgraph cluster_mem {
+        label="Bit-Addressed Struct Packing";
+        style=dashed;
+        color="#4A5568";
+        ByteStruct [label="Byte-Aligned C-Style Struct\n3b + 13b + 5b + 11b padded\nOften 8-12 bytes w/ alignment", fillcolor="#FEFCBF"];
+        SiltStruct [label="Silt Bit-Slice Layout\n[0..3) tag | [3..16) s13 | [16..21) u5 | [21..32) u11\nExact 32 bits (4 bytes), zero padding", fillcolor="#BEE3F8"];
+    }
+
+    Fixed32 -> Silt1 [label="Mixed-width savings\n11.2% - 21.4%"];
+    ByteStruct -> SiltStruct [label="ldbit / stbit across\narbitrary bit offsets"];
+}
