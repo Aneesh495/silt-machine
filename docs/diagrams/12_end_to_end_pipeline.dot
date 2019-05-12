@@ -1,0 +1,21 @@
+digraph EndToEndPipeline {
+    rankdir=LR;
+    node [shape=box, fontname="Helvetica", fontsize=11, style="rounded,filled", fillcolor="#F7FAFC", color="#2D3748"];
+    edge [fontname="Helvetica", fontsize=10, color="#4A5568"];
+
+    Src [label=".silt Assembly Source\n(Rust or Selfhost stage3.sltx)", fillcolor="#BEE3F8"];
+    Asm [label="silt-asm\nLexer + Hygienic Macros +\nSpan Branch Relaxer"];
+    Obj [label=".slto Object / .sltx Exec\nSHA-256 + CRC32 + Relocs", fillcolor="#E9D8FD"];
+
+    Ref [label="ReferenceVm\nExact Bit Provenance"];
+    Opt [label="OptimizedVm\nThreaded Fast Dispatch"];
+    Dbg [label="silt-dbg\nBreaks + Bit Watchpoints +\nReplay + JSONL Trace", fillcolor="#FEFCBF"];
+    A64 [label="silt-a64\nDirect AArch64 + ELF64\n(W^X + llvm-mc oracle)", fillcolor="#FEEBC8"];
+    C17 [label="c_abi/silt_runtime\nAAPCS64 Bridge +\nASan/UBSan Tests", fillcolor="#FED7D7"];
+
+    Src -> Asm -> Obj;
+    Obj -> Ref;
+    Obj -> Opt;
+    Obj -> Dbg;
+    Obj -> A64 -> C17;
+}
