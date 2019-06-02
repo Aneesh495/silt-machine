@@ -50,7 +50,8 @@ const CTX_TRAP_CB: u16 = 128;
 const CTX_STATIC_HDR_GEN: u16 = 136; // { u32 gen=1, u32 pad=0 }
 const CTX_HEAP_META_CUR: u16 = 144;
 const CTX_FRAME_HDR: u16 = 160;
-pub const NATIVE_CTX_BYTES: usize = 176;
+const CTX_SPILL_R8: u16 = 176;
+pub const NATIVE_CTX_BYTES: usize = 184;
 pub const CAP_TAG_BYTE: u16 = 0x5A00; // shifted by 48 -> top byte 0x5A
 
 /// Compiles a `SiltExecutable` into a standalone static AArch64 Linux ELF64 binary.
@@ -479,13 +480,13 @@ fn align_up(v: u64, align: u64) -> u64 {
 /// Maps Silt register 0..=24 directly to A64 GPR (0..=15 -> 0..=15, 16..=24 -> 19..=27).
 fn map_direct_reg(r: Reg) -> Option<A64Reg> {
     match r.0 {
-        0..=15 => Some(r.0),
+        0..=7 | 9..=15 => Some(r.0),
         16..=24 => Some(r.0 + 3),
         28 => Some(X29_FP),
         29 => Some(X30_LR),
         30 => Some(XZR_SP),
         31 => Some(XZR_SP),
-        _ => None, // r25, r26, r27 spilled in ctx
+        _ => None, // r8, r25, r26, r27 spilled in ctx (X8 reserved as dedicated A64 scratch)
     }
 }
 
@@ -497,6 +498,7 @@ fn read_silt_reg(asm: &mut A64Assembler, r: Reg, scratch: A64Reg) -> A64Reg {
         return hw;
     }
     let off = match r.0 {
+        8 => CTX_SPILL_R8,
         25 => CTX_SPILL_R25,
         26 => CTX_SPILL_R26,
         27 => CTX_SPILL_R27,
@@ -517,6 +519,7 @@ fn write_silt_reg(asm: &mut A64Assembler, r: Reg, val_reg: A64Reg) {
         return;
     }
     let off = match r.0 {
+        8 => CTX_SPILL_R8,
         25 => CTX_SPILL_R25,
         26 => CTX_SPILL_R26,
         27 => CTX_SPILL_R27,
@@ -1090,10 +1093,12 @@ fn lower_one_instr(
             let br = read_silt_reg(asm, bits_reg, X16);
             asm.stp_pre(X0, X1, XZR_SP, -16);
             asm.stp_pre(X2, X3, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, br);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::HeapAlloc));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             write_silt_reg(asm, rd, X16);
@@ -1101,15 +1106,19 @@ fn lower_one_instr(
         Instruction::HeapFree { cap } => {
             let cr = read_silt_reg(asm, cap, X16);
             asm.stp_pre(X0, X1, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, cr);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::HeapFree));
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
         }
         Instruction::HostCall { id, flags: _ } => {
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.movz(X16, id, 0);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::HostCall));
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
         }
         Instruction::CapOffI { rd, base, bit_off } => {
             emit_cap_off(asm, rd, base, None, bit_off as i64, helpers);
@@ -1191,12 +1200,19 @@ fn lower_one_instr(
         }
         Instruction::LdCap { rt, base, bit_off } => {
             let b = read_silt_reg(asm, base, X16);
+            if b != X16 {
+                asm.mov_reg(X16, b);
+            }
             asm.stp_pre(X0, X1, XZR_SP, -16);
-            asm.mov_reg(X0, b);
+            asm.stp_pre(X2, X3, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
+            asm.mov_reg(X0, X16);
             asm.mov_imm64(X1, (bit_off as i64) as u64);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::LdCap));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
+            asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             write_silt_reg(asm, rt, X16);
         }
@@ -1211,11 +1227,13 @@ fn lower_one_instr(
             }
             asm.stp_pre(X0, X1, XZR_SP, -16);
             asm.stp_pre(X2, X3, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, X16);
             asm.mov_imm64(X1, (bit_off as i64) as u64);
             asm.mov_reg(X2, X17);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::StCap));
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
         }
@@ -1230,11 +1248,13 @@ fn lower_one_instr(
             }
             asm.stp_pre(X0, X1, XZR_SP, -16);
             asm.stp_pre(X2, X3, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, X16);
             asm.mov_reg(X1, X17);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::CapSlice));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             write_silt_reg(asm, rd, X16);
@@ -1250,11 +1270,13 @@ fn lower_one_instr(
             }
             asm.stp_pre(X0, X1, XZR_SP, -16);
             asm.stp_pre(X2, X3, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, X16);
             asm.mov_reg(X1, X17);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::CapPerms));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             write_silt_reg(asm, rd, X16);
@@ -1263,10 +1285,12 @@ fn lower_one_instr(
             let br = read_silt_reg(asm, bits_reg, X16);
             asm.stp_pre(X0, X1, XZR_SP, -16);
             asm.stp_pre(X2, X3, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, br);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::StackAlloc));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             write_silt_reg(asm, rd, X16);
@@ -1289,8 +1313,10 @@ fn lower_one_instr(
             asm.mov_reg(X0, X16);
             asm.mov_reg(X1, X17);
             asm.mov_reg(X2, X8);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::BitSliceCopy));
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X2, X3, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
         }
@@ -1304,20 +1330,24 @@ fn lower_one_instr(
         Instruction::Br { target } => {
             let t = read_silt_reg(asm, target, X16);
             asm.stp_pre(X0, X1, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, t);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::ResolvePc));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             asm.br(X16);
         }
         Instruction::CallR { target } => {
             let t = read_silt_reg(asm, target, X16);
             asm.stp_pre(X0, X1, XZR_SP, -16);
+            asm.stp_pre(X8, X30_LR, XZR_SP, -16);
             asm.mov_reg(X0, t);
             let c = asm.bl_off(0);
             helpers.push((c, HelperKind::ResolvePc));
             asm.mov_reg(X16, X0);
+            asm.ldp_post(X8, X30_LR, XZR_SP, 16);
             asm.ldp_post(X0, X1, XZR_SP, 16);
             asm.blr(X16);
         }
@@ -1342,6 +1372,7 @@ fn emit_adr_rel(
     let va = u64::try_from(vaddr).map_err(|_| "negative adr vaddr")?;
     asm.stp_pre(X0, X1, XZR_SP, -16);
     asm.stp_pre(X2, X3, XZR_SP, -16);
+    asm.stp_pre(X8, X30_LR, XZR_SP, -16);
     if va < text_len {
         asm.ldr_u64_imm(X0, X28, CTX_TEXT_PTR);
         asm.mov_imm64(X1, va * 8);
@@ -1365,6 +1396,7 @@ fn emit_adr_rel(
     let c = asm.bl_off(0);
     helpers.push((c, HelperKind::CapNew));
     asm.mov_reg(X16, X0);
+    asm.ldp_post(X8, X30_LR, XZR_SP, 16);
     asm.ldp_post(X2, X3, XZR_SP, 16);
     asm.ldp_post(X0, X1, XZR_SP, 16);
     write_silt_reg(asm, rd, X16);
@@ -1816,9 +1848,11 @@ fn emit_call_ldbit(
     }
     asm.movz(X2, width.bits() as u16, 0);
     asm.movz(X3, signed as u16, 0);
+    asm.stp_pre(X8, X30_LR, XZR_SP, -16);
     let c = asm.bl_off(0);
     helpers.push((c, HelperKind::LdBit));
     asm.mov_reg(X16, X0);
+    asm.ldp_post(X8, X30_LR, XZR_SP, 16);
     asm.ldp_post(X2, X3, XZR_SP, 16);
     asm.ldp_post(X0, X1, XZR_SP, 16);
     write_silt_reg(asm, rt, X16);
@@ -1863,8 +1897,10 @@ fn emit_call_stbit(
         asm.mov_imm64(X1, disp as u64);
     }
     asm.movz(X2, width.bits() as u16, 0);
+    asm.stp_pre(X8, X30_LR, XZR_SP, -16);
     let c = asm.bl_off(0);
     helpers.push((c, HelperKind::StBit));
+    asm.ldp_post(X8, X30_LR, XZR_SP, 16);
     asm.ldp_post(X2, X3, XZR_SP, 16);
     asm.ldp_post(X0, X1, XZR_SP, 16);
 }
@@ -1918,8 +1954,10 @@ fn emit_cap_off(
     asm.add_reg(X1, X17, X1);      // new bit_offset
     asm.ldr_u64_imm(X2, X16, 24);  // len_bits
     asm.ldr_u32_imm(X3, X16, 32);  // perms
+    asm.stp_pre(X8, X30_LR, XZR_SP, -16);
     let c = asm.bl_off(0);
     helpers.push((c, HelperKind::CapNew));
+    asm.ldp_post(X8, X30_LR, XZR_SP, 16);
     asm.ldp_post(X17, X8, XZR_SP, 16);
     asm.ldp_post(X2, X8, XZR_SP, 16);
     asm.ubfx(X16, X0, 0, 56);
