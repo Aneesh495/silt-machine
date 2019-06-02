@@ -46,6 +46,7 @@ typedef struct SiltNativeCtx {
     uint64_t entry_sp;
     uint64_t frame_hdr;
     uint64_t c_ext_cb;
+    uint64_t spill_r8;
 } SiltNativeCtx;
 
 typedef int64_t (*silt_entry_fn)(SiltNativeCtx *ctx);
