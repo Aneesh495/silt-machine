@@ -1794,16 +1794,51 @@ fn lower_alu(
             }
         }
         AluOp::Rol => {
-            asm.mov_imm64(d, w as u64);
-            asm.sub_reg(X17, d, X17);
-            asm.rorv(d, X16, X17);
-            if w < 64 {
+            if w == 64 {
+                asm.mov_imm64(X8, 64);
+                asm.sub_reg(X17, X8, X17);
+                asm.rorv(d, X16, X17);
+            } else {
+                // Reduce b mod w into X17 cleanly
+                if w.is_power_of_two() {
+                    asm.mov_imm64(X8, (w - 1) as u64);
+                    asm.and_reg(X17, X17, X8);
+                } else {
+                    asm.stp_pre(X2, XZR_SP, XZR_SP, -16);
+                    asm.mov_imm64(X8, w as u64);
+                    asm.udiv_reg(X2, X17, X8);
+                    asm.msub_reg(X17, X2, X8, X17);
+                    asm.ldp_post(X2, XZR_SP, XZR_SP, 16);
+                }
+                // d = ((a << rot) | (a >> (w - rot))) & mask(w)
+                asm.mov_imm64(X8, w as u64);
+                asm.sub_reg(X8, X8, X17);
+                asm.lslv(X17, X16, X17);
+                asm.lsrv(X8, X16, X8);
+                asm.orr_reg(d, X17, X8);
                 asm.ubfx(d, d, 0, w);
             }
         }
         AluOp::Ror => {
-            asm.rorv(d, X16, X17);
-            if w < 64 {
+            if w == 64 {
+                asm.rorv(d, X16, X17);
+            } else {
+                if w.is_power_of_two() {
+                    asm.mov_imm64(X8, (w - 1) as u64);
+                    asm.and_reg(X17, X17, X8);
+                } else {
+                    asm.stp_pre(X2, XZR_SP, XZR_SP, -16);
+                    asm.mov_imm64(X8, w as u64);
+                    asm.udiv_reg(X2, X17, X8);
+                    asm.msub_reg(X17, X2, X8, X17);
+                    asm.ldp_post(X2, XZR_SP, XZR_SP, 16);
+                }
+                // d = ((a >> rot) | (a << (w - rot))) & mask(w)
+                asm.mov_imm64(X8, w as u64);
+                asm.sub_reg(X8, X8, X17);
+                asm.lsrv(X17, X16, X17);
+                asm.lslv(X8, X16, X8);
+                asm.orr_reg(d, X17, X8);
                 asm.ubfx(d, d, 0, w);
             }
         }
