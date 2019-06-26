@@ -51,6 +51,17 @@
 .extern std_arena_alloc_bits
 .extern std_arena_used_bits
 
+.extern std_bloom_new
+.extern std_bloom_free
+.extern std_bloom_insert
+.extern std_bloom_contains
+.extern std_ring_new
+.extern std_ring_free
+.extern std_ring_len
+.extern std_ring_push
+.extern std_ring_pop
+.extern std_sha256_single_block
+
 .extern std_io_write_cstr
 .extern std_io_write_u64
 
@@ -63,6 +74,7 @@ s_num_hex:   .ascii "0xCAFEbabe"
 s_k1:        .ascii "alpha"
 s_k2:        .ascii "beta"
 s_k3:        .ascii "gamma"
+s_abc:       .ascii "abc"
 s_pass:      .asciz "STDLIB_ALL_OK\n"
 s_fail:      .asciz "STDLIB_FAIL:"
 
@@ -351,6 +363,64 @@ _start:
 .ok20:
     mov.s r0, r16
     call std_arena_free
+
+    ; 8. crypto_bit: bloom filter + ring buffer + SHA-256("abc")
+    movi32 r0, #256
+    movi r1, #3
+    call std_bloom_new
+    mov.s r16, r0
+    movi r1, #42
+    call std_bloom_insert
+    mov.s r0, r16
+    movi r1, #99
+    call std_bloom_insert
+    mov.s r0, r16
+    movi r1, #42
+    call std_bloom_contains
+    cmpi.w64 r0, #1
+    b.eq .ok21
+    movi r0, #21
+    b fail_code
+.ok21:
+    mov.s r0, r16
+    call std_bloom_free
+
+    movi r0, #4
+    call std_ring_new
+    mov.s r16, r0
+    movi r1, #101
+    call std_ring_push
+    mov.s r0, r16
+    movi r1, #202
+    call std_ring_push
+    mov.s r0, r16
+    call std_ring_pop
+    cmpi.w64 r0, #1
+    b.ne .f22
+    cmpi.w64 r1, #101
+    b.eq .ok22
+.f22:
+    movi r0, #22
+    b fail_code
+.ok22:
+    mov.s r0, r16
+    call std_ring_free
+
+    movi32 r0, #256
+    heap.alloc r16, r0
+    adr r0, s_abc
+    movi r1, #3
+    mov.s r2, r16
+    call std_sha256_single_block
+    ldbit.u.w32 r1, [r16, #0]
+    ; "abc" SHA-256 word 0 = 0xba7816bf -> big-endian bytes in memory = little-endian u32 0xbf1678ba
+    movi32 r2, #0xbf1678ba
+    cmp.w32 r1, r2
+    b.eq .ok23
+    movi r0, #23
+    b fail_code
+.ok23:
+    heap.free r16
 
     movi r0, #1
     adr r1, s_pass
