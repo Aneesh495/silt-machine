@@ -1,0 +1,432 @@
+; Standard library: SHA-256 digest (FIPS 180-4), bit-packed Bloom filter, and bounded ring buffer.
+; Bloom header (192 bits = 24 bytes):
+;   +0   : bits_cap (BitCap, m bits)
+;   +64  : m_bits (u64, bit vector length)
+;   +128 : k_hashes (u64, hash probe count)
+; Ring header (256 bits = 32 bytes):
+;   +0   : data_cap (BitCap)
+;   +64  : cap_elems (u64)
+;   +128 : head (u64)
+;   +192 : count (u64)
+
+.global std_bloom_new
+.global std_bloom_free
+.global std_bloom_insert
+.global std_bloom_contains
+.global std_ring_new
+.global std_ring_free
+.global std_ring_len
+.global std_ring_push
+.global std_ring_pop
+.global std_sha256_single_block
+
+.rodata
+.align 4
+sha256_k:
+    .u32 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
+    .u32 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
+    .u32 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
+    .u32 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967
+    .u32 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85
+    .u32 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070
+    .u32 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
+    .u32 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+
+sha256_h0:
+    .u32 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+
+.text
+
+; std_bloom_new(r0 = m_bits, r1 = k_hashes) -> r0 = BloomCap
+std_bloom_new:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    cmpi.w64 r16, #64
+    b.hs .sbn_okm
+    movi r16, #64
+.sbn_okm:
+    movi r0, #192
+    heap.alloc r18, r0
+    heap.alloc r2, r16
+    stcap r2, [r18, #0]
+    stbit.w64 r16, [r18, #64]
+    stbit.l.w64 r17, [r18, #128]
+    ; Zero-clear bit vector
+    mov.s r3, zr
+.sbn_zero:
+    cmp.w64 r3, r16
+    b.hs .sbn_done
+    movi r4, #64
+    sub.w64.wrap r5, r16, r3
+    cmp.w64 r5, r4
+    b.hs .sbn_w
+    mov.s r4, r5
+.sbn_w:
+    ; Use 1-bit loop for tail simplicity
+    stbit.x.w1 zr, [r2, r3, <<#0]
+    addi.w64 r3, r3, #1
+    b .sbn_zero
+.sbn_done:
+    mov.s r0, r18
+    leave #0, #3
+    ret
+
+; std_bloom_free(r0 = bloom)
+std_bloom_free:
+    ldcap r1, [r0, #0]
+    heap.free r1
+    heap.free r0
+    ret
+
+; _bloom_pair(r0 = key) -> r0 = h1, r1 = h2 (splitmix64 double hashing)
+_bloom_pair:
+    movz r1, #0x7f4a, lsl #0
+    movk r1, #0x7c15, lsl #16
+    movk r1, #0xb979, lsl #32
+    movk r1, #0x9e37, lsl #48
+    add.w64.wrap r0, r0, r1
+    shri.w64 r2, r0, #30
+    eor.w64.wrap r0, r0, r2
+    movz r3, #0x1eb3, lsl #0
+    movk r3, #0xd04c, lsl #16
+    movk r3, #0x49b7, lsl #32
+    movk r3, #0xbf58, lsl #48
+    mul.w64.wrap r0, r0, r3
+    shri.w64 r2, r0, #27
+    eor.w64.wrap r0, r0, r2
+    movz r4, #0x1331, lsl #0
+    movk r4, #0x609b, lsl #16
+    movk r4, #0x4d11, lsl #32
+    movk r4, #0x94d0, lsl #48
+    mul.w64.wrap r1, r0, r4
+    shri.w64 r2, r1, #31
+    eor.w64.wrap r1, r1, r2
+    orri.w64 r1, r1, #1 ; odd step
+    ret
+
+; std_bloom_insert(r0 = bloom, r1 = key)
+std_bloom_insert:
+    enter #0, #5
+    mov.s r16, r0
+    mov.s r0, r1
+    call _bloom_pair
+    mov.s r17, r0 ; h1
+    mov.s r18, r1 ; h2
+    ldcap r19, [r16, #0]
+    ldbit.u.w64 r20, [r16, #64] ; m
+    ldbit.l.w64 r2, [r16, #128] ; k
+    mov.s r3, zr
+    movi r4, #1
+.sbi_loop:
+    cmp.w64 r3, r2
+    b.hs .sbi_done
+    mul.w64.wrap r5, r3, r18
+    add.w64.wrap r5, r17, r5
+    urem.w64.wrap r5, r5, r20
+    stbit.x.w1 r4, [r19, r5, <<#0]
+    addi.w64 r3, r3, #1
+    b .sbi_loop
+.sbi_done:
+    leave #0, #5
+    ret
+
+; std_bloom_contains(r0 = bloom, r1 = key) -> r0 = 1 if present else 0
+std_bloom_contains:
+    enter #0, #5
+    mov.s r16, r0
+    mov.s r0, r1
+    call _bloom_pair
+    mov.s r17, r0
+    mov.s r18, r1
+    ldcap r19, [r16, #0]
+    ldbit.u.w64 r20, [r16, #64]
+    ldbit.l.w64 r2, [r16, #128]
+    mov.s r3, zr
+.sbc_loop:
+    cmp.w64 r3, r2
+    b.hs .sbc_yes
+    mul.w64.wrap r5, r3, r18
+    add.w64.wrap r5, r17, r5
+    urem.w64.wrap r5, r5, r20
+    ldbit.ux.w1 r6, [r19, r5, <<#0]
+    cbz r6, .sbc_no
+    addi.w64 r3, r3, #1
+    b .sbc_loop
+.sbc_yes:
+    movi r0, #1
+    leave #0, #5
+    ret
+.sbc_no:
+    mov.s r0, zr
+    leave #0, #5
+    ret
+
+; std_ring_new(r0 = cap_u64_elems) -> r0 = RingCap
+std_ring_new:
+    enter #0, #2
+    mov.s r16, r0
+    cmpi.w64 r16, #4
+    b.hs .srn_ok
+    movi r16, #4
+.srn_ok:
+    movi r0, #256
+    heap.alloc r17, r0
+    shli.w64 r0, r16, #6 ; * 64 bits
+    heap.alloc r1, r0
+    stcap r1, [r17, #0]
+    stbit.w64 r16, [r17, #64]
+    stbit.l.w64 zr, [r17, #128]
+    stbit.l.w64 zr, [r17, #192]
+    mov.s r0, r17
+    leave #0, #2
+    ret
+
+std_ring_free:
+    ldcap r1, [r0, #0]
+    heap.free r1
+    heap.free r0
+    ret
+
+std_ring_len:
+    ldbit.l.w64 r0, [r0, #192]
+    ret
+
+; std_ring_push(r0 = ring, r1 = val) -> r0 = 1 if pushed else 0 (full)
+std_ring_push:
+    ldbit.u.w64 r2, [r0, #64]   ; cap
+    ldbit.l.w64 r3, [r0, #128]  ; head
+    ldbit.l.w64 r4, [r0, #192]  ; count
+    cmp.w64 r4, r2
+    b.lo .srp_ok
+    mov.s r0, zr
+    ret
+.srp_ok:
+    add.w64.wrap r5, r3, r4
+    urem.w64.wrap r5, r5, r2
+    ldcap r6, [r0, #0]
+    stbit.x.w64 r1, [r6, r5, <<#6]
+    addi.w64 r4, r4, #1
+    stbit.l.w64 r4, [r0, #192]
+    movi r0, #1
+    ret
+
+; std_ring_pop(r0 = ring) -> r0 = 1 if popped else 0, r1 = value
+std_ring_pop:
+    ldbit.l.w64 r4, [r0, #192] ; count
+    cbz r4, .srpop_empty
+    ldbit.u.w64 r2, [r0, #64]  ; cap
+    ldbit.l.w64 r3, [r0, #128] ; head
+    ldcap r6, [r0, #0]
+    ldbit.ux.w64 r1, [r6, r3, <<#6]
+    addi.w64 r3, r3, #1
+    urem.w64.wrap r3, r3, r2
+    subi.w64 r4, r4, #1
+    stbit.l.w64 r3, [r0, #128]
+    stbit.l.w64 r4, [r0, #192]
+    movi r0, #1
+    ret
+.srpop_empty:
+    mov.s r0, zr
+    mov.s r1, zr
+    ret
+
+; std_sha256_single_block(r0 = msg_cap, r1 = msg_len_le55, r2 = out32_cap)
+; Computes exact FIPS 180-4 SHA-256 for single-block messages (0..=55 bytes).
+std_sha256_single_block:
+    enter #0, #9
+    mov.s r16, r0 ; msg
+    mov.s r17, r1 ; len bytes (0..55)
+    mov.s r18, r2 ; out32
+
+    ; Stack-allocate W[64] u32 = 2048 bits and H[8]+a..h state = 512 bits
+    movi32 r0, #2048
+    stack.alloc r19, r0
+    movi32 r0, #512
+    stack.alloc r20, r0
+
+    ; Copy padded 64-byte block into W[0..16]: zero W[0..64] first
+    mov.s r3, zr
+.sh_zw:
+    cmpi.w64 r3, #64
+    b.hs .sh_cpmsg
+    stbit.x.w32 zr, [r19, r3, <<#5]
+    addi.w64 r3, r3, #1
+    b .sh_zw
+.sh_cpmsg:
+    mov.s r3, zr
+.sh_cpl:
+    cmp.w64 r3, r17
+    b.hs .sh_pad1
+    ldbit.ux.w8 r4, [r16, r3, <<#3]
+    ; Write byte r3 big-endian into W[r3 >> 2]
+    shri.w64 r5, r3, #2
+    andi.w64 r6, r3, #3
+    movi r7, #3
+    sub.w64.wrap r7, r7, r6
+    shli.w64 r7, r7, #3 ; shift = (3 - (i&3)) * 8
+    shl.w32.wrap r4, r4, r7
+    ldbit.ux.w32 r8, [r19, r5, <<#5]
+    orr.w32.wrap r8, r8, r4
+    stbit.x.w32 r8, [r19, r5, <<#5]
+    addi.w64 r3, r3, #1
+    b .sh_cpl
+.sh_pad1:
+    ; Append 0x80 at byte index r17
+    shri.w64 r5, r17, #2
+    andi.w64 r6, r17, #3
+    movi r7, #3
+    sub.w64.wrap r7, r7, r6
+    shli.w64 r7, r7, #3
+    movi r4, #0x80
+    shl.w32.wrap r4, r4, r7
+    ldbit.ux.w32 r8, [r19, r5, <<#5]
+    orr.w32.wrap r8, r8, r4
+    stbit.x.w32 r8, [r19, r5, <<#5]
+    ; Write bit length (r17 * 8) into W[15] (low u32)
+    shli.w64 r4, r17, #3
+    movi r5, #15
+    stbit.x.w32 r4, [r19, r5, <<#5]
+
+    ; Expand W[16..64]
+    movi r3, #16
+.sh_exp:
+    cmpi.w64 r3, #64
+    b.hs .sh_init_h
+    subi.w64 r4, r3, #15
+    ldbit.ux.w32 r5, [r19, r4, <<#5] ; w[i-15]
+    movi r6, #7
+    ror.w32.wrap r7, r5, r6
+    movi r6, #18
+    ror.w32.wrap r8, r5, r6
+    eor.w32.wrap r7, r7, r8
+    shri.w32 r8, r5, #3
+    eor.w32.wrap r7, r7, r8 ; s0
+
+    subi.w64 r4, r3, #2
+    ldbit.ux.w32 r5, [r19, r4, <<#5] ; w[i-2]
+    movi r6, #17
+    ror.w32.wrap r8, r5, r6
+    movi r6, #19
+    ror.w32.wrap r9, r5, r6
+    eor.w32.wrap r8, r8, r9
+    shri.w32 r9, r5, #10
+    eor.w32.wrap r8, r8, r9 ; s1
+
+    subi.w64 r4, r3, #16
+    ldbit.ux.w32 r5, [r19, r4, <<#5]
+    subi.w64 r4, r3, #7
+    ldbit.ux.w32 r6, [r19, r4, <<#5]
+    add.w32.wrap r5, r5, r7
+    add.w32.wrap r5, r5, r6
+    add.w32.wrap r5, r5, r8
+    stbit.x.w32 r5, [r19, r3, <<#5]
+    addi.w64 r3, r3, #1
+    b .sh_exp
+
+.sh_init_h:
+    adr r21, sha256_h0
+    adr r22, sha256_k
+    mov.s r3, zr
+.sh_ih:
+    cmpi.w64 r3, #8
+    b.hs .sh_init_wvars
+    ldbit.ux.w32 r4, [r21, r3, <<#5]
+    stbit.x.w32 r4, [r20, r3, <<#5]          ; H[0..8] at slots 0..7
+    addi.w64 r5, r3, #8
+    stbit.x.w32 r4, [r20, r5, <<#5]          ; a..h at slots 8..15
+    addi.w64 r3, r3, #1
+    b .sh_ih
+
+.sh_init_wvars:
+    mov.s r23, zr ; round i = 0..64
+.sh_rnd:
+    cmpi.w64 r23, #64
+    b.hs .sh_fin
+    ; Load a..h from slots 8..15
+    ldbit.l.w32 r4,  [r20, #256] ; a (slot 8)
+    ldbit.l.w32 r5,  [r20, #288] ; b (slot 9)
+    ldbit.l.w32 r6,  [r20, #320] ; c (slot 10)
+    ldbit.l.w32 r7,  [r20, #352] ; d (slot 11)
+    ldbit.l.w32 r8,  [r20, #384] ; e (slot 12)
+    ldbit.l.w32 r9,  [r20, #416] ; f (slot 13)
+    ldbit.l.w32 r10, [r20, #448] ; g (slot 14)
+    ldbit.l.w32 r11, [r20, #480] ; h (slot 15)
+
+    ; S1 = ror(e,6) ^ ror(e,11) ^ ror(e,25)
+    movi r1, #6
+    ror.w32.wrap r12, r8, r1
+    movi r1, #11
+    ror.w32.wrap r13, r8, r1
+    eor.w32.wrap r12, r12, r13
+    movi r1, #25
+    ror.w32.wrap r13, r8, r1
+    eor.w32.wrap r12, r12, r13
+
+    ; ch = (e & f) ^ (~e & g)
+    and.w32.wrap r13, r8, r9
+    not.w32 r14, r8
+    and.w32.wrap r14, r14, r10
+    eor.w32.wrap r13, r13, r14
+
+    ; temp1 = h + S1 + ch + K[i] + W[i]
+    ldbit.ux.w32 r14, [r22, r23, <<#5]
+    ldbit.ux.w32 r15, [r19, r23, <<#5]
+    add.w32.wrap r12, r11, r12
+    add.w32.wrap r12, r12, r13
+    add.w32.wrap r12, r12, r14
+    add.w32.wrap r12, r12, r15 ; r12 = temp1
+
+    ; S0 = ror(a,2) ^ ror(a,13) ^ ror(a,22)
+    movi r1, #2
+    ror.w32.wrap r13, r4, r1
+    movi r1, #13
+    ror.w32.wrap r14, r4, r1
+    eor.w32.wrap r13, r13, r14
+    movi r1, #22
+    ror.w32.wrap r14, r4, r1
+    eor.w32.wrap r13, r13, r14
+
+    ; maj = (a & b) ^ (a & c) ^ (b & c)
+    and.w32.wrap r14, r4, r5
+    and.w32.wrap r15, r4, r6
+    eor.w32.wrap r14, r14, r15
+    and.w32.wrap r15, r5, r6
+    eor.w32.wrap r14, r14, r15
+
+    ; temp2 = S0 + maj (in r13)
+    add.w32.wrap r13, r13, r14
+
+    ; Update working state back into slots 8..15:
+    ; h=g, g=f, f=e, e=d+temp1, d=c, c=b, b=a, a=temp1+temp2
+    stbit.l.w32 r10, [r20, #480] ; new h = g
+    stbit.l.w32 r9,  [r20, #448] ; new g = f
+    stbit.l.w32 r8,  [r20, #416] ; new f = e
+    add.w32.wrap r14, r7, r12
+    stbit.l.w32 r14, [r20, #384] ; new e = d + temp1
+    stbit.l.w32 r6,  [r20, #352] ; new d = c
+    stbit.l.w32 r5,  [r20, #320] ; new c = b
+    stbit.l.w32 r4,  [r20, #288] ; new b = a
+    add.w32.wrap r14, r12, r13
+    stbit.l.w32 r14, [r20, #256] ; new a = temp1 + temp2
+
+    addi.w64 r23, r23, #1
+    b .sh_rnd
+
+.sh_fin:
+    mov.s r3, zr
+.sh_outl:
+    cmpi.w64 r3, #8
+    b.hs .sh_done
+    ldbit.ux.w32 r4, [r20, r3, <<#5]
+    addi.w64 r5, r3, #8
+    ldbit.ux.w32 r6, [r20, r5, <<#5]
+    add.w32.wrap r4, r4, r6
+    bswap.w32 r4, r4
+    stbit.x.w32 r4, [r18, r3, <<#5]
+    addi.w64 r3, r3, #1
+    b .sh_outl
+
+.sh_done:
+    leave #0, #9
+    ret
