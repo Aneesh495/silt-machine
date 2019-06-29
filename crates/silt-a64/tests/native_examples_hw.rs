@@ -71,12 +71,15 @@ fn hardware_arm64_matches_ref_and_opt_vm_across_examples_and_stdlib() {
         ("10_huffman_bitstream", &["examples/10_huffman_bitstream.silt"]),
         ("11_varint_leb128_codec", &["examples/11_varint_leb128_codec.silt"]),
         ("12_allocator_stress", &["examples/12_allocator_stress.silt"]),
+        ("13_sha256_nist_verify", &["examples/13_sha256_nist_verify.silt"]),
+        ("14_bitfield_btree_index", &["examples/14_bitfield_btree_index.silt"]),
         (
             "stdlib_full",
             &[
                 "stdlib/alloc.silt",
                 "stdlib/bitbuf.silt",
                 "stdlib/bytebuf.silt",
+                "stdlib/crypto_bit.silt",
                 "stdlib/intops.silt",
                 "stdlib/io.silt",
                 "stdlib/map.silt",
@@ -123,11 +126,13 @@ fn hardware_arm64_matches_ref_and_opt_vm_across_examples_and_stdlib() {
                     hw_stdout.contains(&format!("OK:{code}\n")),
                     "{name}: expected OK:{code}, got:\n{hw_stdout}"
                 );
-                let expected_out = String::from_utf8_lossy(&ro.stdout);
-                assert!(
-                    hw_stdout.contains(&format!("STDOUT:{expected_out}")),
-                    "{name}: expected STDOUT:{expected_out}, got:\n{hw_stdout}"
-                );
+                if !ro.stdout.is_empty() {
+                    let expected_out = String::from_utf8_lossy(&ro.stdout);
+                    assert!(
+                        hw_stdout.contains(&format!("STDOUT:{expected_out}")),
+                        "{name}: expected STDOUT:{expected_out}, got:\n{hw_stdout}"
+                    );
+                }
             }
             other => panic!("{name}: unexpected stop {other:?}"),
         }
