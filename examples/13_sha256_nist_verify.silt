@@ -1,0 +1,236 @@
+; Example 13: Self-Contained Bit-Level NIST SHA-256 Digest Vector Verifier
+; Computes FIPS 180-4 SHA-256("abc") in pure Silt-1 (rotr, bswap, cross-byte indexed bit I/O)
+; and asserts exact big-endian digest:
+;   ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+
+.global _start
+
+.rodata
+.align 4
+msg_abc:  .ascii "abc"
+msg_pass: .asciz "SHA256_NIST_ABC_OK\n"
+k_consts:
+    .u32 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
+    .u32 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
+    .u32 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
+    .u32 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967
+    .u32 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85
+    .u32 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070
+    .u32 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
+    .u32 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+iv_init:
+    .u32 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+expected_digest:
+    .u32 0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad
+
+.text
+
+compute_sha256_abc:
+    enter #0, #9
+    mov.s r16, r0 ; msg cap
+    mov.s r17, r1 ; len = 3
+    mov.s r18, r2 ; out cap (8 u32 host order)
+    movi32 r0, #2048
+    stack.alloc r19, r0
+    movi32 r0, #512
+    stack.alloc r20, r0
+    mov.s r3, zr
+.z_l:
+    cmpi.w64 r3, #64
+    b.hs .c_l
+    stbit.x.w32 zr, [r19, r3, <<#5]
+    addi.w64 r3, r3, #1
+    b .z_l
+.c_l:
+    mov.s r3, zr
+.cl_l:
+    cmp.w64 r3, r17
+    b.hs .p1
+    ldbit.ux.w8 r4, [r16, r3, <<#3]
+    shri.w64 r5, r3, #2
+    andi.w64 r6, r3, #3
+    movi r7, #3
+    sub.w64.wrap r7, r7, r6
+    shli.w64 r7, r7, #3
+    shl.w32.wrap r4, r4, r7
+    ldbit.ux.w32 r8, [r19, r5, <<#5]
+    orr.w32.wrap r8, r8, r4
+    stbit.x.w32 r8, [r19, r5, <<#5]
+    addi.w64 r3, r3, #1
+    b .cl_l
+.p1:
+    shri.w64 r5, r17, #2
+    andi.w64 r6, r17, #3
+    movi r7, #3
+    sub.w64.wrap r7, r7, r6
+    shli.w64 r7, r7, #3
+    movi r4, #0x80
+    shl.w32.wrap r4, r4, r7
+    ldbit.ux.w32 r8, [r19, r5, <<#5]
+    orr.w32.wrap r8, r8, r4
+    stbit.x.w32 r8, [r19, r5, <<#5]
+    shli.w64 r4, r17, #3
+    movi r5, #15
+    stbit.x.w32 r4, [r19, r5, <<#5]
+
+    movi r3, #16
+.exp_l:
+    cmpi.w64 r3, #64
+    b.hs .init_l
+    subi.w64 r4, r3, #15
+    ldbit.ux.w32 r5, [r19, r4, <<#5]
+    movi r6, #7
+    ror.w32.wrap r7, r5, r6
+    movi r6, #18
+    ror.w32.wrap r8, r5, r6
+    eor.w32.wrap r7, r7, r8
+    shri.w32 r8, r5, #3
+    eor.w32.wrap r7, r7, r8
+
+    subi.w64 r4, r3, #2
+    ldbit.ux.w32 r5, [r19, r4, <<#5]
+    movi r6, #17
+    ror.w32.wrap r8, r5, r6
+    movi r6, #19
+    ror.w32.wrap r9, r5, r6
+    eor.w32.wrap r8, r8, r9
+    shri.w32 r9, r5, #10
+    eor.w32.wrap r8, r8, r9
+
+    subi.w64 r4, r3, #16
+    ldbit.ux.w32 r5, [r19, r4, <<#5]
+    subi.w64 r4, r3, #7
+    ldbit.ux.w32 r6, [r19, r4, <<#5]
+    add.w32.wrap r5, r5, r7
+    add.w32.wrap r5, r5, r6
+    add.w32.wrap r5, r5, r8
+    stbit.x.w32 r5, [r19, r3, <<#5]
+    addi.w64 r3, r3, #1
+    b .exp_l
+
+.init_l:
+    adr r21, iv_init
+    adr r22, k_consts
+    mov.s r3, zr
+.il_2:
+    cmpi.w64 r3, #8
+    b.hs .rnd_s
+    ldbit.ux.w32 r4, [r21, r3, <<#5]
+    stbit.x.w32 r4, [r20, r3, <<#5]
+    addi.w64 r5, r3, #8
+    stbit.x.w32 r4, [r20, r5, <<#5]
+    addi.w64 r3, r3, #1
+    b .il_2
+
+.rnd_s:
+    mov.s r23, zr
+.rnd_l:
+    cmpi.w64 r23, #64
+    b.hs .fin_l
+    ldbit.l.w32 r4,  [r20, #256]
+    ldbit.l.w32 r5,  [r20, #288]
+    ldbit.l.w32 r6,  [r20, #320]
+    ldbit.l.w32 r7,  [r20, #352]
+    ldbit.l.w32 r8,  [r20, #384]
+    ldbit.l.w32 r9,  [r20, #416]
+    ldbit.l.w32 r10, [r20, #448]
+    ldbit.l.w32 r11, [r20, #480]
+
+    movi r1, #6
+    ror.w32.wrap r12, r8, r1
+    movi r1, #11
+    ror.w32.wrap r13, r8, r1
+    eor.w32.wrap r12, r12, r13
+    movi r1, #25
+    ror.w32.wrap r13, r8, r1
+    eor.w32.wrap r12, r12, r13
+
+    and.w32.wrap r13, r8, r9
+    not.w32 r14, r8
+    and.w32.wrap r14, r14, r10
+    eor.w32.wrap r13, r13, r14
+
+    ldbit.ux.w32 r14, [r22, r23, <<#5]
+    ldbit.ux.w32 r15, [r19, r23, <<#5]
+    add.w32.wrap r12, r11, r12
+    add.w32.wrap r12, r12, r13
+    add.w32.wrap r12, r12, r14
+    add.w32.wrap r12, r12, r15
+
+    movi r1, #2
+    ror.w32.wrap r13, r4, r1
+    movi r1, #13
+    ror.w32.wrap r14, r4, r1
+    eor.w32.wrap r13, r13, r14
+    movi r1, #22
+    ror.w32.wrap r14, r4, r1
+    eor.w32.wrap r13, r13, r14
+
+    and.w32.wrap r14, r4, r5
+    and.w32.wrap r15, r4, r6
+    eor.w32.wrap r14, r14, r15
+    and.w32.wrap r15, r5, r6
+    eor.w32.wrap r14, r14, r15
+    add.w32.wrap r13, r13, r14
+
+    stbit.l.w32 r10, [r20, #480]
+    stbit.l.w32 r9,  [r20, #448]
+    stbit.l.w32 r8,  [r20, #416]
+    add.w32.wrap r14, r7, r12
+    stbit.l.w32 r14, [r20, #384]
+    stbit.l.w32 r6,  [r20, #352]
+    stbit.l.w32 r5,  [r20, #320]
+    stbit.l.w32 r4,  [r20, #288]
+    add.w32.wrap r14, r12, r13
+    stbit.l.w32 r14, [r20, #256]
+
+    addi.w64 r23, r23, #1
+    b .rnd_l
+
+.fin_l:
+    mov.s r3, zr
+.fl_l:
+    cmpi.w64 r3, #8
+    b.hs .done
+    ldbit.ux.w32 r4, [r20, r3, <<#5]
+    addi.w64 r5, r3, #8
+    ldbit.ux.w32 r6, [r20, r5, <<#5]
+    add.w32.wrap r4, r4, r6
+    stbit.x.w32 r4, [r18, r3, <<#5]
+    addi.w64 r3, r3, #1
+    b .fl_l
+.done:
+    leave #0, #9
+    ret
+
+_start:
+    movi32 r0, #256
+    heap.alloc r16, r0
+    adr r0, msg_abc
+    movi r1, #3
+    mov.s r2, r16
+    call compute_sha256_abc
+
+    adr r17, expected_digest
+    mov.s r3, zr
+.chk_sha:
+    cmpi.w64 r3, #8
+    b.hs .ok_sha
+    ldbit.ux.w32 r4, [r16, r3, <<#5]
+    ldbit.ux.w32 r5, [r17, r3, <<#5]
+    cmp.w32 r4, r5
+    b.ne .fail
+    addi.w64 r3, r3, #1
+    b .chk_sha
+
+.ok_sha:
+    heap.free r16
+    movi r0, #1
+    adr r1, msg_pass
+    movi r2, #19
+    hostcall #1
+    mov.s r0, zr
+    halt
+.fail:
+    movi r0, #1
+    halt
