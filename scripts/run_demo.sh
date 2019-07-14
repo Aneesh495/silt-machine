@@ -31,7 +31,9 @@ for ex in examples/01_cross_byte_parser.silt \
           examples/09_c_abi_interop.silt \
           examples/10_huffman_bitstream.silt \
           examples/11_varint_leb128_codec.silt \
-          examples/12_allocator_stress.silt; do
+          examples/12_allocator_stress.silt \
+          examples/13_sha256_nist_verify.silt \
+          examples/14_bitfield_btree_index.silt; do
     "$SILT" assemble "$ex" -o "$TMP_DIR/cur.sltx" >/dev/null
     set +e
     out_ref="$("$SILT" run --engine ref "$TMP_DIR/cur.sltx")"
