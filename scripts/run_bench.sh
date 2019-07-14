@@ -33,18 +33,30 @@ workloads = [
     ("ex10_huffman_bitstream", ["examples/10_huffman_bitstream.silt"]),
     ("ex11_varint_leb128", ["examples/11_varint_leb128_codec.silt"]),
     ("ex12_allocator_stress", ["examples/12_allocator_stress.silt"]),
+    ("ex13_sha256_nist", ["examples/13_sha256_nist_verify.silt"]),
+    ("ex14_bitfield_btree", ["examples/14_bitfield_btree_index.silt"]),
     ("stdlib_full", [
         "stdlib/alloc.silt", "stdlib/bitbuf.silt", "stdlib/bytebuf.silt",
-        "stdlib/intops.silt", "stdlib/io.silt", "stdlib/map.silt",
-        "stdlib/parse.silt", "stdlib/test_stdlib.silt", "stdlib/utf8.silt",
+        "stdlib/crypto_bit.silt", "stdlib/intops.silt", "stdlib/io.silt",
+        "stdlib/map.silt", "stdlib/parse.silt", "stdlib/test_stdlib.silt", "stdlib/utf8.silt",
     ]),
 ]
 
-rows = []
 with tempfile.TemporaryDirectory() as td:
+    native_bench = os.path.join(td, "bench_nat")
+    has_native_bench = False
+    if os.uname().machine in ("arm64", "aarch64") and os.path.exists("c_abi/bench_native.c"):
+        rc = subprocess.run(
+            ["cc", "-std=c17", "-O2", "-I", "c_abi", "c_abi/bench_native.c", "c_abi/silt_runtime.c", "-o", native_bench],
+            capture_output=True,
+        ).returncode
+        has_native_bench = (rc == 0)
+
+    rows = []
     for name, srcs in workloads:
         sltx = os.path.join(td, f"{name}.sltx")
         elf = os.path.join(td, f"{name}.elf")
+        blob = os.path.join(td, f"{name}.blob")
 
         t0 = time.perf_counter()
         subprocess.check_call([silt_bin, "assemble", *srcs, "-o", sltx], stdout=subprocess.DEVNULL)
@@ -56,17 +68,24 @@ with tempfile.TemporaryDirectory() as td:
         insns = int(m.group(1)) if m else 0
         code_bytes = int(m.group(2)) if m else 0
 
-        # Disassembly byte/parcel histogram vs fixed-width 32-bit baseline
         fixed_32b_bytes = insns * 4
         code_savings_pct = (1.0 - (code_bytes / fixed_32b_bytes)) * 100.0 if fixed_32b_bytes > 0 else 0.0
 
-        # Native ELF64 emission timing and code size (lowers already-linked .sltx)
         t0 = time.perf_counter()
-        nat_out = subprocess.check_output([silt_bin, "native", sltx, "-o", elf], text=True).strip()
+        subprocess.check_output([silt_bin, "native", sltx, "-o", elf], text=True)
         nat_ms = (time.perf_counter() - t0) * 1000.0
         elf_bytes = os.path.getsize(elf)
 
-        # Measure ReferenceVm vs OptimizedVm wall time (3 warm iterations median)
+        native_us = None
+        if has_native_bench:
+            subprocess.check_call([silt_bin, "native", sltx, "--darwin-blob", "-o", blob], stdout=subprocess.DEVNULL)
+            out_n = subprocess.run([native_bench, blob, "50"], capture_output=True, text=True)
+            if out_n.returncode == 0:
+                try:
+                    native_us = round(json.loads(out_n.stdout.strip())["per_run_us"], 2)
+                except Exception:
+                    native_us = None
+
         def bench_vm(engine):
             times = []
             for _ in range(3):
@@ -92,10 +111,9 @@ with tempfile.TemporaryDirectory() as td:
             "native_lower_ms": round(nat_ms, 2),
             "ref_vm_median_ms": round(ref_ms, 2),
             "opt_vm_median_ms": round(opt_ms, 2),
+            "native_a64_us": native_us if native_us is not None else -1.0,
         })
 
-# Run built-in C17 hardware vs VM compute benchmark via cargo/silt if needed,
-# and also write structured CSV + JSON reports.
 csv_path = os.path.join(out_dir, "BENCHMARKS.csv")
 with open(csv_path, "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -107,7 +125,7 @@ with open(json_path, "w") as f:
     json.dump({"rows": rows}, f, indent=2)
 
 print(f"Wrote {csv_path} and {json_path}")
-print(f"{'workload':24s} {'insns':>6s} {'siltB':>7s} {'fix32B':>7s} {'save%':>7s} {'ref_ms':>7s} {'opt_ms':>7s}")
+print(f"{'workload':24s} {'insns':>6s} {'siltB':>7s} {'fix32B':>7s} {'save%':>7s} {'ref_ms':>7s} {'opt_ms':>7s} {'a64_us':>8s}")
 for r in rows:
-    print(f"{r['workload']:24s} {r['insns']:6d} {r['silt_code_bytes']:7d} {r['fixed32_code_bytes']:7d} {r['code_density_savings_pct']:6.2f}% {r['ref_vm_median_ms']:7.2f} {r['opt_vm_median_ms']:7.2f}")
+    print(f"{r['workload']:24s} {r['insns']:6d} {r['silt_code_bytes']:7d} {r['fixed32_code_bytes']:7d} {r['code_density_savings_pct']:6.2f}% {r['ref_vm_median_ms']:7.2f} {r['opt_vm_median_ms']:7.2f} {r['native_a64_us']:8.2f}")
 PY
