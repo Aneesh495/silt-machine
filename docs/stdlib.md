@@ -12,6 +12,7 @@ All Silt standard library modules are freestanding Silt-1 assembly modules linki
 * `stdlib/map.silt`: capability-safe open-addressing hash map with automatic power-of-two rehashing (`std_map_new`, `std_map_free`, `std_map_len`, `std_map_put`, `std_map_get`, `std_map_contains`).
 * `stdlib/alloc.silt`: bit-addressed slab allocator returning isolated `cap.slice` handles (`std_arena_new`, `std_arena_free`, `std_arena_reset`, `std_arena_alloc_bits`, `std_arena_alloc_bytes`, `std_arena_used_bits`).
 * `stdlib/io.silt`: capability-checked stdout/stderr, formatted integer printing, CLI argv access, and sandboxed file I/O (`std_io_*`).
+* `stdlib/crypto_bit.silt`: bit-packed SplitMix64 Bloom filter (`std_bloom_*`), bounded ring buffer (`std_ring_*`), and FIPS 180-4 SHA-256 compression (`std_sha256_single_block`).
 
 ## Running the Stdlib Test Suite
 

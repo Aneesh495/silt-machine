@@ -71,3 +71,38 @@ Memory bits are addressed in little-bit-endian order: bit `k` of a region reside
 - Relaxable branches (`b`, `bcc`, `call`, `tail`, `adr`) widen monotonically (`W16 -> W32 -> W48`) when target distances exceed short/medium ranges. Since widths never shrink, relaxation terminates in at most `N` widening steps.
 - Indirect jumps (`br`, `callr`) validate that the target lies on a scanned instruction start boundary within an executable region (`InvalidJumpTarget` otherwise).
 - `hostcall #id` mediates OS interaction (`exit`, `write`, `read`, `open`, `close`, `clock_ns`, `argc`, `argv`, `debug_emit`) with capability-checked buffers.
+
+## 6. Complete Hostcall and Trap Code Tables
+
+### 6.1 Hostcall Registry
+
+| ID | Service | Arguments | Return / Effect |
+|---|---|---|---|
+| `0` | Exit | `r0 = exit_code` | Halts execution cleanly with signed exit status `r0` |
+| `1` | Write | `r0 = fd`, `r1 = buf_cap`, `r2 = len_bytes` | Writes up to `len_bytes` from readable `buf_cap`; updates stdout buffer or sandboxed file |
+| `2` | Read | `r0 = fd`, `r1 = buf_cap`, `r2 = max_bytes` | Reads bytes into writable `buf_cap` (`R\|W`); returns byte count in `r0` |
+| `3` | Open (sandbox) | `r0 = path_cap`, `r1 = len`, `r2 = flags` | Requires `allow_fs = true`; rejects `..` traversal; opens under allowed root |
+| `4` | Close | `r0 = fd` | Closes open sandbox file descriptor |
+| `5` | Stderr Write | `r1 = buf_cap`, `r2 = len_bytes` | Writes diagnostic slice into captured `stderr` buffer |
+| `6` | Arg Count | none | Returns `argc` in `r0` |
+| `7` | Arg Read | `r0 = idx`, `r1 = dst_cap`, `r2 = max_len` | Copies `argv[idx]` NUL-free bytes into writable `dst_cap`; returns byte length |
+| `8` | Monotonic Clock | none | Returns deterministic step counter (if `deterministic_clock`) or host monotonic ns |
+
+### 6.2 Architectural Trap Codes
+
+| Trap Code | Variant | Native Trigger / VM Condition |
+|---|---|---|
+| `1` | `SignedOverflow` | Signed `.traps` arithmetic/negation or `MIN / -1` exceeded `[-2^(W-1), 2^(W-1)-1]` |
+| `2` | `UnsignedOverflow` | Unsigned `.trapu` arithmetic exceeded `[0, 2^W - 1]` |
+| `3` | `DivisionByZero` | `udiv`, `sdiv`, `urem`, or `srem` divisor equaled zero |
+| `4` | `InvalidShiftAmount` / `InvalidJumpTarget` | Trapping shift `>= W` or non-boundary indirect `br`/`callr` target |
+| `5` | `InvalidBswapWidth` | `bswap` invoked with width not divisible by 8 |
+| `6` | `ExplicitTrap(code)` | Executed `trap #imm` |
+| `7` | `FuelExhausted` | Step counter reached deterministic fuel budget |
+| `8` | `UnalignedAccess` | `ldcap` / `stcap` bit offset not divisible by 64 bits |
+| `9` | `OutOfBounds` | Bit interval `[eff_bit, eff_bit + W)` outside `[base_bit, base_bit + len_bits)` or OOM |
+| `10` | `PermissionDenied` | Read/write/exec/cap capability lacked required `PERM_*` bit |
+| `11` | `DanglingCapability` | Region freed (`heap.free`) or stack frame exited (`leave` after `stack.alloc`) |
+| `12` | `CapabilityForgery` | Integer scalar dereferenced as capability or overwritten slot `ldcap` |
+| `14` | `HostCallDenied` / `ReservedOpcode` | Sandbox-disallowed hostcall or illegal `wtag = 11` / reserved opcode |
+
