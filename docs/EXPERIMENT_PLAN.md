@@ -15,12 +15,14 @@ Benchmarks are automated via [scripts/run_bench.sh](../scripts/run_bench.sh) (`m
 - **Instruction & Code Size**: Extracted via `silt verify` across all benchmarks and compared against fixed 32-bit baseline (`4 * insns`).
 - **Process Latency**: 3 warm invocations per workload (`ReferenceVm` and `OptimizedVm` median wall-clock ms).
 
-## Observed Density Results
+## Observed Density & Native Execution Results
 
-- `examples/10_huffman_bitstream.silt`: `98` insns = `308 B` vs `392 B` (`-21.43%`)
-- `examples/11_varint_leb128_codec.silt`: `75` insns = `242 B` vs `300 B` (`-19.33%`)
-- `examples/03_numeric_kernel.silt`: `52` insns = `172 B` vs `208 B` (`-17.31%`)
-- `stdlib_full` (8 modules + suite): `1,317` insns = `4,494 B` vs `5,268 B` (`-14.69%`)
+- `examples/10_huffman_bitstream.silt`: `98` insns = `308 B` vs `392 B` (`-21.43%`), native ARM64 `50.62 us`
+- `examples/11_varint_leb128_codec.silt`: `75` insns = `242 B` vs `300 B` (`-19.33%`), native ARM64 `51.08 us`
+- `examples/03_numeric_kernel.silt`: `52` insns = `172 B` vs `208 B` (`-17.31%`), native ARM64 `82.36 us`
+- `examples/14_bitfield_btree_index.silt`: `105` insns = `370 B` vs `420 B` (`-11.90%` code, `25%` 48-bit node packing), native ARM64 `53.32 us`
+- `examples/13_sha256_nist_verify.silt`: `176` insns = `676 B` vs `704 B` (`-3.98%`), native ARM64 `83.86 us`
+- `stdlib_full` (9 modules + test suite): `1,670` insns = `5,814 B` vs `6,680 B` (`-12.96%`), native ARM64 `116.86 us`
 
 ## Preregistered Honest Non-Wins
 

@@ -14,6 +14,20 @@ Relocatable `.o` output emits `.text`, `.rodata`, `.data`, `.bss`, `.symtab` (lo
 
 ## C17 Interoperability
 
-`c_abi/silt_runtime.h` and `c_abi/silt_runtime.c` expose `silt_exec_a64_blob` and `silt_cap_read_ptr`, validating capability handles from C17 and executing lowered A64 code under AAPCS64 callee-saved register preservation.
+`c_abi/silt_runtime.h` and `c_abi/silt_runtime.c` expose `silt_exec_a64_blob`, `silt_exec_a64_blob_ext`, `silt_cap_read_ptr`, `silt_cap_write_ptr`, and `silt_make_cap`, validating capability handles from C17 and executing lowered A64 code under AAPCS64 callee-saved register preservation (`c_abi/bench_native.c` drives repeated in-process timings).
+
+### `SiltNativeCtx` Memory Layout (`184` Bytes)
+
+| Offset | Field | Purpose |
+|---|---|---|
+| `0..24` | `spill_r25..r27` | Spill slots for Silt registers `r25..r27` |
+| `24..40` | `cap_cur`, `cap_end` | Bump arena for 48-byte `SiltCapDesc` allocations |
+| `40..56` | `heap_cur`, `heap_end` | Linear bit-memory heap arena |
+| `56..72` | `argc`, `argv` | Bridged CLI arguments |
+| `72..120` | section ptr/bit_len pairs | Base host pointers and bit capacities for `.rodata`, `.data`, `.text` |
+| `120..136` | `host_cb`, `trap_cb` | Native hostcall and `setjmp`-based trap callbacks |
+| `136..160` | `static_hdr_gen`, `heap_meta_cur`, `entry_sp` | Liveness generation root and clean `halt` stack unwind pointer |
+| `160..176` | `frame_hdr`, `c_ext_cb` | Active `stack.alloc` frame-revocation header chain and external C callback |
+| `176..184` | `spill_r8` | Spill slot freeing hardware `x8` as dedicated non-aliasing scratch #3 |
 
 See [diagrams/07_elf64_layout.svg](diagrams/07_elf64_layout.svg).

@@ -16,3 +16,5 @@ All twelve examples under [examples/](../examples/01_cross_byte_parser.silt) ass
 | [10_huffman_bitstream.silt](../examples/10_huffman_bitstream.silt) | Variable-length prefix Huffman bit writer/reader (`-21.43%` density) | Prints `HUFFMAN_BITSTREAM_OK` |
 | [11_varint_leb128_codec.silt](../examples/11_varint_leb128_codec.silt) | ZigZag + LEB128 varint bit-packed roundtrip over negative/positive ints | Prints `VARINT_ZIGZAG_OK` |
 | [12_allocator_stress.silt](../examples/12_allocator_stress.silt) | Heap allocation/free capability provenance stress & generation churn | Prints `ALLOCATOR_STRESS_OK` |
+| [13_sha256_nist_verify.silt](../examples/13_sha256_nist_verify.silt) | Full 64-round FIPS 180-4 SHA-256("abc") in pure Silt-1 (`ror.w32`, `stack.alloc`) | Prints `SHA256_NIST_ABC_OK` |
+| [14_bitfield_btree_index.silt](../examples/14_bitfield_btree_index.silt) | 48-bit sorted B-Tree leaf (`u29` key + `u19` val, 25% denser than 64-bit) + `ldcap`/`stcap` | Prints `BITFIELD_BTREE_OK` |
