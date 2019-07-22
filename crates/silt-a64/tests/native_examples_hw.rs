@@ -73,6 +73,8 @@ fn hardware_arm64_matches_ref_and_opt_vm_across_examples_and_stdlib() {
         ("12_allocator_stress", &["examples/12_allocator_stress.silt"]),
         ("13_sha256_nist_verify", &["examples/13_sha256_nist_verify.silt"]),
         ("14_bitfield_btree_index", &["examples/14_bitfield_btree_index.silt"]),
+        ("15_elf64_inspector", &["examples/15_elf64_inspector.silt"]),
+        ("16_lz77_bit_compressor", &["examples/16_lz77_bit_compressor.silt"]),
         (
             "stdlib_full",
             &[

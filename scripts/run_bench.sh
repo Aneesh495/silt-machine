@@ -35,6 +35,8 @@ workloads = [
     ("ex12_allocator_stress", ["examples/12_allocator_stress.silt"]),
     ("ex13_sha256_nist", ["examples/13_sha256_nist_verify.silt"]),
     ("ex14_bitfield_btree", ["examples/14_bitfield_btree_index.silt"]),
+    ("ex15_elf64_inspector", ["examples/15_elf64_inspector.silt"]),
+    ("ex16_lz77_compressor", ["examples/16_lz77_bit_compressor.silt"]),
     ("stdlib_full", [
         "stdlib/alloc.silt", "stdlib/bitbuf.silt", "stdlib/bytebuf.silt",
         "stdlib/crypto_bit.silt", "stdlib/intops.silt", "stdlib/io.silt",

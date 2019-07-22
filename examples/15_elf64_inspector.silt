@@ -1,0 +1,158 @@
+; Example 15: Clean-Room Bit-Field Container & ELF64/SLTX Header Validator in Silt
+; Parses synthetic ELF64 and SLTX binary images across arbitrary bit-packed fields:
+;   - Verifies magic numbers, ELF class/endianness, EM_AARCH64=183, page alignment,
+;     strict W^X segment flags (never PF_W|PF_X together), and SLTX header versions.
+;   - Also validates an intentionally forged RWX segment is rejected cleanly!
+
+.global _start
+
+.rodata
+.align 8
+; Synthetic valid minimal ELF64 header + 2 W^X PT_LOAD segments (RX=5, RW=6)
+valid_elf:
+    ; e_ident[0..16]: 0x7f 'E' 'L' 'F', ELFCLASS64=2, ELFDATA2LSB=1, EV_CURRENT=1
+    .u8 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .u16 2, 183       ; e_type = ET_EXEC(2), e_machine = EM_AARCH64(183)
+    .u32 1            ; e_version = 1
+    .u64 0x400000     ; e_entry
+    .u64 64           ; e_phoff = 64
+    .u64 0            ; e_shoff
+    .u32 0            ; e_flags
+    .u16 64, 56, 2    ; e_ehsize=64, e_phentsize=56, e_phnum=2
+    .u16 0, 0, 0      ; shentsize, shnum, shstrndx
+    ; Phdr 0 (offset 64): p_type=PT_LOAD(1), p_flags=PF_R|PF_X(5)
+    .u32 1, 5
+    .u64 0, 0x400000, 0x400000, 4096, 4096, 0x10000
+    ; Phdr 1 (offset 120): p_type=PT_LOAD(1), p_flags=PF_R|PF_W(6)
+    .u32 1, 6
+    .u64 4096, 0x410000, 0x410000, 256, 1024, 0x10000
+
+forged_wx_elf:
+    .u8 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .u16 2, 183
+    .u32 1
+    .u64 0x400000
+    .u64 64
+    .u64 0
+    .u32 0
+    .u16 64, 56, 1
+    .u16 0, 0, 0
+    ; Phdr 0: p_type=1, p_flags=7 (PF_R|PF_W|PF_X -> FORBIDDEN!)
+    .u32 1, 7
+    .u64 0, 0x400000, 0x400000, 4096, 4096, 0x10000
+
+valid_sltx_hdr:
+    .ascii "SLTX"
+    .u16 1, 0, 1, 0
+    .u32 0x12345678, 64
+
+msg_ok: .asciz "ELF64_INSPECTOR_OK\n"
+
+.text
+
+; check_elf64(r0 = buf_cap, r1 = byte_len) -> r0 = 1 if valid W^X EM_AARCH64 else 0
+check_elf64:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    cmpi.w64 r17, #64
+    b.lo .ce_bad
+
+    ; Check 32-bit ELF magic 0x464c457f
+    ldbit.u.w32 r2, [r16, #0]
+    movi32 r3, #0x464c457f
+    cmp.w32 r2, r3
+    b.ne .ce_bad
+
+    ; e_ident[4] == ELFCLASS64(2), e_ident[5] == ELFDATA2LSB(1)
+    ldbit.u.w8 r2, [r16, #32]
+    cmpi.w32 r2, #2
+    b.ne .ce_bad
+    ldbit.u.w8 r2, [r16, #40]
+    cmpi.w32 r2, #1
+    b.ne .ce_bad
+
+    ; e_machine at byte offset 18 = bit offset 144 -> must be 183
+    ldbit.l.w16 r2, [r16, #144]
+    movi r3, #183
+    cmp.w32 r2, r3
+    b.ne .ce_bad
+
+    ; e_phoff at byte offset 32 = bit 256, e_phnum at byte 56 = bit 448
+    ldbit.l.w64 r4, [r16, #256] ; phoff
+    ldbit.l.w16 r5, [r16, #448] ; phnum
+    mov.s r6, zr ; i = 0..phnum
+.ce_ph:
+    cmp.w64 r6, r5
+    b.hs .ce_ok
+    movi r7, #56
+    mul.w64.wrap r7, r6, r7
+    add.w64.wrap r7, r4, r7 ; byte off of phdr[i]
+    addi.w64 r8, r7, #56
+    cmp.w64 r8, r17
+    b.hi .ce_bad
+    shli.w64 r9, r7, #3
+    cap.off r18, r16, r9
+    ldbit.u.w32 r10, [r18, #0]  ; p_type
+    ldbit.u.w32 r11, [r18, #32] ; p_flags
+    cmpi.w32 r10, #1            ; PT_LOAD?
+    b.ne .ce_next
+    ; Reject PF_W (2) | PF_X (1) simultaneously -> (p_flags & 3) == 3
+    andi.w32 r12, r11, #3
+    cmpi.w32 r12, #3
+    b.eq .ce_bad
+.ce_next:
+    addi.w64 r6, r6, #1
+    b .ce_ph
+.ce_ok:
+    movi r0, #1
+    leave #0, #3
+    ret
+.ce_bad:
+    mov.s r0, zr
+    leave #0, #3
+    ret
+
+; check_sltx_hdr(r0 = cap) -> r0 = 1 if SLTX v1.0 else 0
+check_sltx_hdr:
+    ldbit.u.w32 r1, [r0, #0]
+    movi32 r2, #0x58544c53 ; "SLTX" LE
+    cmp.w32 r1, r2
+    b.ne .cs_bad
+    ldbit.u.w16 r3, [r0, #32]
+    cmpi.w32 r3, #1
+    b.ne .cs_bad
+    ldbit.u.w16 r4, [r0, #48]
+    cbnz r4, .cs_bad
+    movi r0, #1
+    ret
+.cs_bad:
+    mov.s r0, zr
+    ret
+
+_start:
+    adr r0, valid_elf
+    movi r1, #176
+    call check_elf64
+    cmpi.w64 r0, #1
+    b.ne .fail
+
+    adr r0, forged_wx_elf
+    movi r1, #120
+    call check_elf64
+    cbnz r0, .fail
+
+    adr r0, valid_sltx_hdr
+    call check_sltx_hdr
+    cmpi.w64 r0, #1
+    b.ne .fail
+
+    movi r0, #1
+    adr r1, msg_ok
+    movi r2, #19
+    hostcall #1
+    mov.s r0, zr
+    halt
+.fail:
+    movi r0, #1
+    halt

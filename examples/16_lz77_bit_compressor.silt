@@ -1,0 +1,223 @@
+; Example 16: Sliding-Window LZ77 Bitstream Compressor & Exact Decompressor
+; Emits arbitrary bit-width tokens directly across byte boundaries:
+;   - Token tag bit = 0: literal (8 bits = 9 bits total)
+;   - Token tag bit = 1: back-reference <dist:6, len:4> (11 bits total, matches len 3..18)
+; Compresses repetitive payload "ABCABCABCABCDEFABCABC", verifies compression ratio (< input bits),
+; decompresses bit-for-bit back into a separate capability slab, and validates exact byte equality.
+
+.global _start
+
+.rodata
+input_str: .ascii "ABCABCABCABCDEFABCABC" ; 21 bytes = 168 bits
+msg_ok:    .asciz "LZ77_BITSTREAM_OK\n"
+
+.text
+
+; append_bits(r0 = out_cap, r1 = bit_pos, r2 = val, r3 = nbits) -> r0 = new_bit_pos
+append_bits:
+    mov.s r4, r3
+    mov.s r5, zr
+.ab_l:
+    cmp.w64 r5, r4
+    b.hs .ab_d
+    shri.w64 r6, r2, #0
+    shr.w64.wrap r6, r2, r5
+    andi.w64 r6, r6, #1
+    stbit.x.w1 r6, [r0, r1, <<#0]
+    addi.w64 r1, r1, #1
+    addi.w64 r5, r5, #1
+    b .ab_l
+.ab_d:
+    mov.s r0, r1
+    ret
+
+; lz77_compress(r0 = in_cap, r1 = in_len, r2 = out_cap) -> r0 = total_out_bits
+lz77_compress:
+    enter #0, #7
+    mov.s r16, r0 ; in_cap
+    mov.s r17, r1 ; in_len
+    mov.s r18, r2 ; out_cap
+    mov.s r19, zr ; pos = 0
+    mov.s r20, zr ; out_bits = 0
+.lz_main:
+    cmp.w64 r19, r17
+    b.hs .lz_done
+
+    ; Search window [max(0, pos-31) .. pos) for longest match >= 3 (up to 15)
+    mov.s r21, zr ; best_len = 0
+    mov.s r22, zr ; best_dist = 0
+    movi r3, #1   ; dist = 1..=31
+.lz_dsearch:
+    cmpi.w64 r3, #31
+    b.hi .lz_emit
+    cmp.w64 r3, r19
+    b.hi .lz_emit
+    sub.w64.wrap r4, r19, r3 ; cand_start
+    mov.s r5, zr ; mlen = 0
+.lz_mlen:
+    cmpi.w64 r5, #15
+    b.hs .lz_chkbest
+    add.w64.wrap r6, r19, r5
+    cmp.w64 r6, r17
+    b.hs .lz_chkbest
+    add.w64.wrap r7, r4, r5
+    ldbit.ux.w8 r8, [r16, r6, <<#3]
+    ldbit.ux.w8 r9, [r16, r7, <<#3]
+    cmp.w32 r8, r9
+    b.ne .lz_chkbest
+    addi.w64 r5, r5, #1
+    b .lz_mlen
+.lz_chkbest:
+    cmp.w64 r5, r21
+    b.ls .lz_dnext
+    mov.s r21, r5
+    mov.s r22, r3
+.lz_dnext:
+    addi.w64 r3, r3, #1
+    b .lz_dsearch
+
+.lz_emit:
+    cmpi.w64 r21, #3
+    b.lo .lz_lit
+    ; Emit match: 1-bit tag (1) + 6-bit dist + 4-bit (len - 3)
+    mov.s r0, r18
+    mov.s r1, r20
+    movi r2, #1
+    movi r3, #1
+    call append_bits
+    mov.s r20, r0
+
+    mov.s r0, r18
+    mov.s r1, r20
+    mov.s r2, r22
+    movi r3, #6
+    call append_bits
+    mov.s r20, r0
+
+    mov.s r0, r18
+    mov.s r1, r20
+    subi.w64 r2, r21, #3
+    movi r3, #4
+    call append_bits
+    mov.s r20, r0
+
+    add.w64.wrap r19, r19, r21
+    b .lz_main
+
+.lz_lit:
+    mov.s r0, r18
+    mov.s r1, r20
+    mov.s r2, zr
+    movi r3, #1
+    call append_bits
+    mov.s r20, r0
+
+    ldbit.ux.w8 r2, [r16, r19, <<#3]
+    mov.s r0, r18
+    mov.s r1, r20
+    movi r3, #8
+    call append_bits
+    mov.s r20, r0
+
+    addi.w64 r19, r19, #1
+    b .lz_main
+
+.lz_done:
+    mov.s r0, r20
+    leave #0, #7
+    ret
+
+; lz77_decompress(r0 = bits_cap, r1 = total_bits, r2 = dst_cap) -> r0 = dst_bytes
+lz77_decompress:
+    enter #0, #5
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r19, zr ; bit_pos
+    mov.s r20, zr ; dst_pos
+.ld_l:
+    cmp.w64 r19, r17
+    b.hs .ld_done
+    ldbit.ux.w1 r3, [r16, r19, <<#0]
+    addi.w64 r19, r19, #1
+    cbnz r3, .ld_match
+
+    ; Read 8-bit literal via cap.off
+    cap.off r4, r16, r19
+    ldbit.u.w8 r5, [r4, #0]
+    addi.w64 r19, r19, #8
+    stbit.x.w8 r5, [r18, r20, <<#3]
+    addi.w64 r20, r20, #1
+    b .ld_l
+
+.ld_match:
+    cap.off r4, r16, r19
+    ldbit.u.w6 r5, [r4, #0] ; dist
+    ldbit.u.w4 r6, [r4, #6] ; len - 3
+    addi.w64 r6, r6, #3
+    addi.w64 r19, r19, #10
+    mov.s r7, zr
+.ld_cp:
+    cmp.w64 r7, r6
+    b.hs .ld_l
+    sub.w64.wrap r8, r20, r5
+    ldbit.ux.w8 r9, [r18, r8, <<#3]
+    stbit.x.w8 r9, [r18, r20, <<#3]
+    addi.w64 r20, r20, #1
+    addi.w64 r7, r7, #1
+    b .ld_cp
+
+.ld_done:
+    mov.s r0, r20
+    leave #0, #5
+    ret
+
+_start:
+    movi32 r0, #512
+    heap.alloc r16, r0 ; compressed bitstream
+    movi32 r0, #512
+    heap.alloc r17, r0 ; decompressed output
+
+    adr r18, input_str
+    mov.s r0, r18
+    movi r1, #21
+    mov.s r2, r16
+    call lz77_compress
+    mov.s r19, r0 ; total_bits
+
+    ; Verify compression strictly reduced bits below 21 * 8 = 168 bits
+    movi r1, #168
+    cmp.w64 r19, r1
+    b.hs .fail
+
+    mov.s r0, r16
+    mov.s r1, r19
+    mov.s r2, r17
+    call lz77_decompress
+    cmpi.w64 r0, #21
+    b.ne .fail
+
+    ; Verify decompressed buffer matches input_str byte for byte
+    mov.s r3, zr
+.chk:
+    cmpi.w64 r3, #21
+    b.hs .pass
+    ldbit.ux.w8 r4, [r18, r3, <<#3]
+    ldbit.ux.w8 r5, [r17, r3, <<#3]
+    cmp.w32 r4, r5
+    b.ne .fail
+    addi.w64 r3, r3, #1
+    b .chk
+
+.pass:
+    heap.free r16
+    heap.free r17
+    movi r0, #1
+    adr r1, msg_ok
+    movi r2, #18
+    hostcall #1
+    mov.s r0, zr
+    halt
+.fail:
+    movi r0, #1
+    halt
