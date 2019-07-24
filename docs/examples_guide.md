@@ -18,3 +18,5 @@ All twelve examples under [examples/](../examples/01_cross_byte_parser.silt) ass
 | [12_allocator_stress.silt](../examples/12_allocator_stress.silt) | Heap allocation/free capability provenance stress & generation churn | Prints `ALLOCATOR_STRESS_OK` |
 | [13_sha256_nist_verify.silt](../examples/13_sha256_nist_verify.silt) | Full 64-round FIPS 180-4 SHA-256("abc") in pure Silt-1 (`ror.w32`, `stack.alloc`) | Prints `SHA256_NIST_ABC_OK` |
 | [14_bitfield_btree_index.silt](../examples/14_bitfield_btree_index.silt) | 48-bit sorted B-Tree leaf (`u29` key + `u19` val, 25% denser than 64-bit) + `ldcap`/`stcap` | Prints `BITFIELD_BTREE_OK` |
+| [15_elf64_inspector.silt](../examples/15_elf64_inspector.silt) | Clean-room ELF64 W^X & `SLTX` container header verifier in Silt assembly | Prints `ELF64_INSPECTOR_OK` |
+| [16_lz77_bit_compressor.silt](../examples/16_lz77_bit_compressor.silt) | Sliding-window LZ77 variable-width bitstream compressor & decompressor | Prints `LZ77_BITSTREAM_OK` |
