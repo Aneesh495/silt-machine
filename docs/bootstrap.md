@@ -32,4 +32,19 @@ chmod +x scripts/bootstrap_self.sh
 make bootstrap-self
 ```
 
-All generated stage binaries are placed under `target/bootstrap/`.
+All generated stage binaries are placed under `target/bootstrap/`:
+- `stage1.sltx`: produced by Stage 0 Rust (`silt assemble ... --link`)
+- `stage2.sltx`: produced by `silt run --allow-fs . --fuel 200000000 target/bootstrap/stage1.sltx -- selfhost/*.silt -o target/bootstrap/stage2.sltx`
+- `stage3.sltx`: produced by running `stage2.sltx` cleanly with identical inputs to generate `target/bootstrap/stage3.sltx`
+
+## Architectural Design Constraints in Self-Hosted Silt
+
+1. **Chunked Capability Vector (`sh_vec_*`)**: Traditional flat `realloc` loops over raw byte arrays destroy stored capability tags when relocating via byte-copy. `symtab.silt` uses a fixed top-level spine holding capabilities to 64-entry heap chunks transferred exclusively via `ldcap`/`stcap`, preserving every bit-region generation tag.
+2. **Fuel and Determinism**: Self-compiling the entire 11-module compiler (`~6,300` Silt source lines) requires `~75M..95M` VM steps depending on optimization passes; CI and `bootstrap_self.sh` grant `--fuel 200000000` inside a strictly directory-scoped `--allow-fs .` capability sandbox.
+3. **Self-Hosting Language Subset**: All 11 selfhost modules restrict themselves to Silt-1 instructions implemented identically across `ReferenceVm`, `OptimizedVm`, and `silt-a64` (`DarwinCAbi` / `LinuxElf64`), verified across every stage using `sha256sum`/`shasum -a 256` and `c_abi/bootstrap_seed.c`.
+
+## Independent Verification Checklist
+
+- Stage 2 and Stage 3 SHA-256 digests match bit-for-bit (`stage2.sltx == stage3.sltx`).
+- `bootstrap_seed` validates `MAGIC_SLTX`, section framing, instruction boundaries, and CRC32 trailers on `stage1.sltx`, `stage2.sltx`, and `stage3.sltx`.
+- `stage3.sltx` independently compiles standalone user programs (`stdlib/*.silt`, `13_sha256_nist_verify.silt`, `14_bitfield_btree_index.silt`, `15_elf64_inspector.silt`, `16_lz77_bit_compressor.silt`, and `17_crc32_and_base64_bitstream.silt`) into bit-verified `.sltx` binaries passing `silt verify` and matching Stage 0 VM execution.

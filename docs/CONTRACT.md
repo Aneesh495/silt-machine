@@ -23,3 +23,25 @@ Core distinguishing properties:
 - ISA version `Silt-1` (`major=1, minor=0`) freezes opcode families, parcel length tags, register indices, and bit-field layouts.
 - Object format `.slto` (`magic="SLTO"`, version `1.0`) and executable format `.sltx` (`magic="SLTX"`, version `1.0`) embed feature flags, ISA version, and checksums; unknown flags or version mismatches fail verification with nonzero status.
 - Any breaking encoding or ABI change increments the major version and preserves versioned fixtures.
+
+## Workspace Crate Layering and Invariants
+
+| Crate | Responsibility | Allowed Internal Dependencies |
+|---|---|---|
+| `silt-isa` | Canonical 16/32/48/64-bit encoding, decoding, width arithmetic, flags, spec table | None (`std` only) |
+| `silt-obj` | `.slto` / `.sltx` binary serialization, IEEE CRC32, FIPS SHA-256, multi-module linker, static verifier | `silt-isa` |
+| `silt-asm` | Lexer, `.macro`/`.rept` expander, directive/bit-packer parser, monotonic relaxer, ELF relocations | `silt-isa`, `silt-obj` |
+| `silt-vm` | Bit-addressable capability memory, `ReferenceVm`, `OptimizedVm`, sandboxed hostcall dispatcher | `silt-isa`, `silt-obj` |
+| `silt-dbg` | Sub-byte bit watchpoints, breakpoints, register/slice inspection, JSONL trace export, replay | `silt-isa`, `silt-obj`, `silt-vm` |
+| `silt-a64` | Original AArch64 encoder, leaf-safe lowering, `SiltCapDesc` guards, ELF64 writer, LLVM oracle helpers | `silt-isa`, `silt-obj`, `silt-vm` |
+| `silt-verify` | Differential generator/runner (`Ref == Opt == Native`), structured fuzzing, evidence bundle audit | `silt-isa`, `silt-obj`, `silt-asm`, `silt-vm`, `silt-a64` |
+| `silt-cli` | Unified `silt` command-line binary exposing assemble, link, run, native, disasm, debug, verify, diff, fuzz | All internal crates |
+
+## Verification & Acceptance Contract
+
+Every release build enforces:
+1. Zero third-party Rust crates in any `Cargo.toml`.
+2. Zero host undefined behavior in arithmetic evaluators (`u128`/`i128` widened intermediates).
+3. Zero `PT_LOAD` segments permitted to hold writable + executable (`PF_W | PF_X`) permissions simultaneously.
+4. Byte-identical self-hosting fixed point (`stage2.sltx == stage3.sltx`) audited independently by `c_abi/bootstrap_seed.c`.
+5. Independent `silt verify-bundle <EVIDENCE_DIR>` validation checking every SHA-256 entry in `MANIFEST.json` and running 5 destructive negative controls (W^X ELF rejection, unresolved symbol rejection, forged integer dereference trap, CRC32 tampering detection, and instruction-interior entry PC rejection).
