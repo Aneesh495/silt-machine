@@ -159,7 +159,8 @@ pub fn run_negative_controls(silt_bin: &Path, work_dir: &Path) -> Result<Vec<Neg
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         results.push(NegativeControlResult {
             name: "neg_5_interior_entry_pc_rejected".into(),
-            passed: !out.status.success() && stderr.contains("entry"),
+            passed: !out.status.success()
+                && (stderr.contains("interior") || stderr.contains("entry")),
             detail: format!("exit={:?}, stderr={stderr}", out.status.code()),
         });
     }
