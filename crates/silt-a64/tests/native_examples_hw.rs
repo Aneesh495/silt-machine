@@ -75,6 +75,7 @@ fn hardware_arm64_matches_ref_and_opt_vm_across_examples_and_stdlib() {
         ("14_bitfield_btree_index", &["examples/14_bitfield_btree_index.silt"]),
         ("15_elf64_inspector", &["examples/15_elf64_inspector.silt"]),
         ("16_lz77_bit_compressor", &["examples/16_lz77_bit_compressor.silt"]),
+        ("17_crc32_and_base64_bitstream", &["examples/17_crc32_and_base64_bitstream.silt"]),
         (
             "stdlib_full",
             &[
