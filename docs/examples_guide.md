@@ -1,6 +1,6 @@
-# Examples Guide (12 End-to-End Silt Programs)
+# Examples Guide (17 End-to-End Silt Programs)
 
-All twelve examples under [examples/](../examples/01_cross_byte_parser.silt) assemble cleanly with `silt assemble`, pass strict container validation (`silt verify`), run identically on `ReferenceVm` and `OptimizedVm`, and lower to `W^X`-compliant AArch64 ELF64 executables (`silt native`).
+All seventeen examples under [examples/](../examples/01_cross_byte_parser.silt) assemble cleanly with `silt assemble`, pass strict container validation (`silt verify`), run identically on `ReferenceVm` and `OptimizedVm`, and lower to `W^X`-compliant AArch64 ELF64 executables (`silt native`).
 
 | Example | Focus & Bit-Level Technique | Expected Output / Behavior |
 |---|---|---|
@@ -20,3 +20,4 @@ All twelve examples under [examples/](../examples/01_cross_byte_parser.silt) ass
 | [14_bitfield_btree_index.silt](../examples/14_bitfield_btree_index.silt) | 48-bit sorted B-Tree leaf (`u29` key + `u19` val, 25% denser than 64-bit) + `ldcap`/`stcap` | Prints `BITFIELD_BTREE_OK` |
 | [15_elf64_inspector.silt](../examples/15_elf64_inspector.silt) | Clean-room ELF64 W^X & `SLTX` container header verifier in Silt assembly | Prints `ELF64_INSPECTOR_OK` |
 | [16_lz77_bit_compressor.silt](../examples/16_lz77_bit_compressor.silt) | Sliding-window LZ77 variable-width bitstream compressor & decompressor | Prints `LZ77_BITSTREAM_OK` |
+| [17_crc32_and_base64_bitstream.silt](../examples/17_crc32_and_base64_bitstream.silt) | IEEE CRC32(`"123456789"`) + RFC 4648 Base64 6-bit bitstream codec (`bextu.w6`, `stack.alloc`) | Prints `CRC32_BASE64_BITSTREAM_OK` |

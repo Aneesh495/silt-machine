@@ -1,0 +1,176 @@
+; Example 17: IEEE CRC32 Checksum + RFC 4648 Base64 Codec via Silt-1 Bitfields
+; Exercises arbitrary-width bit extraction (bextu.w6 / bswap.w32), bit-packed lookup tables,
+; stack allocation (`stack.alloc`), and byte-level stdout verification.
+
+.global _start
+
+.rodata
+.align 8
+crc_vec:    .ascii "123456789"
+b64_alpha:  .ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+b64_in:     .ascii "Silt-1!"
+b64_exp:    .ascii "U2lsdC0xIQ=="
+msg_ok:     .asciz "CRC32_BASE64_BITSTREAM_OK\n"
+
+.text
+
+; ieee_crc32(r0 = buf_cap, r1 = len) -> r0 = u32 CRC32 (poly 0xEDB88320)
+ieee_crc32:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    movi32 r2, #0xFFFFFFFF
+    movi32 r3, #0xEDB88320
+    mov.s r4, zr
+.crc_byte_loop:
+    cmp.w64 r4, r17
+    b.hs .crc_done
+    ldbit.u.w8 r5, [r16, #0]
+    cap.offi r16, r16, #8
+    eor.w32.wrap r2, r2, r5
+    movi r6, #8
+.crc_bit_loop:
+    andi.w32 r7, r2, #1
+    shri.w32 r2, r2, #1
+    cbz r7, .crc_no_poly
+    eor.w32.wrap r2, r2, r3
+.crc_no_poly:
+    subi.w64 r6, r6, #1
+    cbnz r6, .crc_bit_loop
+    addi.w64 r4, r4, #1
+    b .crc_byte_loop
+.crc_done:
+    not.w32 r0, r2
+    leave #0, #3
+    ret
+
+; b64_encode(r0 = in_cap, r1 = in_len, r2 = out_cap) -> r0 = encoded len
+; Packs each 3-byte big-endian quantum into 24 bits and slices 6-bit symbols with bextu.w6.
+b64_encode:
+    enter #0, #4
+    mov.s r16, r0          ; in_cap
+    mov.s r17, r1          ; rem
+    mov.s r18, r2          ; out_cap
+    adr.m r19, b64_alpha   ; alphabet cap
+    mov.s r8, zr           ; out_len
+.b64_loop:
+    cbz r17, .b64_done
+    ; Build 24-bit big-endian quantum q in r9
+    ldbit.u.w8 r9, [r16, #0]
+    shli.w32 r9, r9, #16
+    movi r10, #1           ; group_bytes = 1
+    cmpi.w64 r17, #1
+    b.eq .b64_emit
+    ldbit.u.w8 r11, [r16, #8]
+    shli.w32 r11, r11, #8
+    orr.w32.wrap r9, r9, r11
+    movi r10, #2
+    cmpi.w64 r17, #2
+    b.eq .b64_emit
+    ldbit.u.w8 r11, [r16, #16]
+    orr.w32.wrap r9, r9, r11
+    movi r10, #3
+.b64_emit:
+    ; Extract [23:18] and [17:12] unconditionally via 6-bit unsigned bitfield extract
+    bextu.w6 r12, r9, #18
+    ldbit.ux.w8 r13, [r19, r12, <<#3]
+    stbit.w8 r13, [r18, #0]
+
+    bextu.w6 r12, r9, #12
+    ldbit.ux.w8 r13, [r19, r12, <<#3]
+    stbit.w8 r13, [r18, #8]
+
+    ; 3rd char: [11:6] if group_bytes >= 2 else '=' (61)
+    movi r13, #61
+    cmpi.w64 r10, #2
+    b.lo .b64_w3
+    bextu.w6 r12, r9, #6
+    ldbit.ux.w8 r13, [r19, r12, <<#3]
+.b64_w3:
+    stbit.w8 r13, [r18, #16]
+
+    ; 4th char: [5:0] if group_bytes == 3 else '=' (61)
+    movi r13, #61
+    cmpi.w64 r10, #3
+    b.lo .b64_w4
+    bextu.w6 r12, r9, #0
+    ldbit.ux.w8 r13, [r19, r12, <<#3]
+.b64_w4:
+    stbit.w8 r13, [r18, #24]
+
+    shli.w64 r14, r10, #3
+    cap.off r16, r16, r14
+    cap.offi r18, r18, #32
+    sub.w64.wrap r17, r17, r10
+    addi.w64 r8, r8, #4
+    b .b64_loop
+.b64_done:
+    mov.s r0, r8
+    leave #0, #4
+    ret
+
+; eq_bytes(r0 = a_cap, r1 = b_cap, r2 = len) -> r0 = 1 if equal else 0
+eq_bytes:
+    cbz r2, .eq_yes
+.eq_loop:
+    ldbit.u.w8 r3, [r0, #0]
+    ldbit.u.w8 r4, [r1, #0]
+    cmp.w32 r3, r4
+    b.ne .eq_no
+    cap.offi r0, r0, #8
+    cap.offi r1, r1, #8
+    subi.w64 r2, r2, #1
+    cbnz r2, .eq_loop
+.eq_yes:
+    movi r0, #1
+    ret
+.eq_no:
+    mov.s r0, zr
+    ret
+
+_start:
+    enter #0, #2
+    ; 1. Verify IEEE CRC32("123456789") == 0xCBF43926
+    adr.m r0, crc_vec
+    movi r1, #9
+    call.m ieee_crc32
+    movi32 r2, #0xCBF43926
+    cmp.w32 r0, r2
+    b.ne .fail
+
+    ; 2. Allocate 256-bit stack buffer via stack.alloc and Base64-encode "Silt-1!"
+    movi r3, #256
+    stack.alloc r16, r3
+    adr.m r0, b64_in
+    movi r1, #7
+    mov.s r2, r16
+    call.m b64_encode
+    cmpi.w64 r0, #12
+    b.ne .fail
+
+    ; 3. Verify Base64 output equals "U2lsdC0xIQ==" byte-for-byte
+    mov.s r0, r16
+    adr.m r1, b64_exp
+    movi r2, #12
+    call.m eq_bytes
+    cmpi.w64 r0, #1
+    b.ne .fail
+
+    ; 4. Also verify CRC32 of the encoded Base64 string is deterministic non-zero
+    mov.s r0, r16
+    movi r1, #12
+    call.m ieee_crc32
+    cbz r0, .fail
+
+    ; 5. Write success banner to stdout
+    movi r0, #1
+    adr.m r1, msg_ok
+    movi r2, #26
+    hostcall #1, #0
+    mov.s r0, zr
+    leave #0, #2
+    ret
+.fail:
+    movi r0, #1
+    leave #0, #2
+    ret

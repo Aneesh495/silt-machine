@@ -37,6 +37,7 @@ workloads = [
     ("ex14_bitfield_btree", ["examples/14_bitfield_btree_index.silt"]),
     ("ex15_elf64_inspector", ["examples/15_elf64_inspector.silt"]),
     ("ex16_lz77_compressor", ["examples/16_lz77_bit_compressor.silt"]),
+    ("ex17_crc32_base64", ["examples/17_crc32_and_base64_bitstream.silt"]),
     ("stdlib_full", [
         "stdlib/alloc.silt", "stdlib/bitbuf.silt", "stdlib/bytebuf.silt",
         "stdlib/crypto_bit.silt", "stdlib/intops.silt", "stdlib/io.silt",
