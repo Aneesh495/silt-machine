@@ -12,6 +12,7 @@
 #include <pthread.h>
 #endif
 
+#if defined(__aarch64__) || defined(__arm64__)
 static jmp_buf g_trap_jmp;
 static volatile uint64_t g_trap_code = 0;
 static uint8_t *g_stdout_buf = NULL;
@@ -22,6 +23,7 @@ static void silt_c_trap_handler(uint64_t code) {
     g_trap_code = code;
     longjmp(g_trap_jmp, 1);
 }
+#endif
 
 const uint8_t *silt_cap_read_ptr(uint64_t tagged_cap, uint64_t needed_bytes) {
     if ((tagged_cap & SILT_CAP_TAG_MASK) != SILT_CAP_TAG_VAL) {
@@ -83,6 +85,7 @@ uint64_t silt_make_cap(SiltNativeCtx *ctx, void *host_buf, uint64_t bit_offset, 
     return SILT_CAP_TAG_VAL | ((uint64_t)(uintptr_t)desc & SILT_CAP_PTR_MASK);
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
 static uint64_t silt_c_hostcall_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t id) {
     if (id == 0) {
         g_trap_code = 0;
@@ -114,6 +117,7 @@ static uint64_t silt_c_hostcall_handler(uint64_t a0, uint64_t a1, uint64_t a2, u
     silt_c_trap_handler(14);
     return 0;
 }
+#endif
 
 int silt_exec_a64_blob_ext(
     const uint8_t *code, size_t code_len,
@@ -141,9 +145,9 @@ int silt_exec_a64_blob_ext(
 #if defined(__APPLE__)
     mmap_flags |= MAP_JIT;
 #endif
-    size_t alloc_code = (code_len + 4095) & ~(size_t)4095;
+    volatile size_t alloc_code = (code_len + 4095) & ~(size_t)4095;
     if (alloc_code == 0) alloc_code = 4096;
-    void *exec_mem = mmap(NULL, alloc_code, PROT_READ | PROT_WRITE | PROT_EXEC, mmap_flags, -1, 0);
+    void * volatile exec_mem = mmap(NULL, alloc_code, PROT_READ | PROT_WRITE | PROT_EXEC, mmap_flags, -1, 0);
     if (exec_mem == MAP_FAILED) {
         return -2;
     }
@@ -159,19 +163,19 @@ int silt_exec_a64_blob_ext(
 #endif
 
     size_t ro_alloc = rodata_len + 16;
-    uint8_t *ro_buf = (uint8_t *)calloc(1, ro_alloc);
+    uint8_t * volatile ro_buf = (uint8_t *)calloc(1, ro_alloc);
     if (rodata_len > 0 && rodata) memcpy(ro_buf, rodata, rodata_len);
 
     size_t rw_alloc = data_len + bss_len + 16;
-    uint8_t *rw_buf = (uint8_t *)calloc(1, rw_alloc);
+    uint8_t * volatile rw_buf = (uint8_t *)calloc(1, rw_alloc);
     if (data_len > 0 && data) memcpy(rw_buf, data, data_len);
 
     size_t cap_pool_sz = 1024 * 1024;
     size_t heap_meta_sz = 128 * 1024;
     size_t heap_arena_sz = 4 * 1024 * 1024;
-    uint8_t *cap_pool = (uint8_t *)calloc(1, cap_pool_sz);
-    uint8_t *heap_meta = (uint8_t *)calloc(1, heap_meta_sz);
-    uint8_t *heap_arena = (uint8_t *)calloc(1, heap_arena_sz);
+    uint8_t * volatile cap_pool = (uint8_t *)calloc(1, cap_pool_sz);
+    uint8_t * volatile heap_meta = (uint8_t *)calloc(1, heap_meta_sz);
+    uint8_t * volatile heap_arena = (uint8_t *)calloc(1, heap_arena_sz);
 
     SiltNativeCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -202,7 +206,7 @@ int silt_exec_a64_blob_ext(
     *out_trap_code = 0;
     int j = setjmp(g_trap_jmp);
     if (j == 0) {
-        silt_entry_fn fn = (silt_entry_fn)exec_mem;
+        silt_entry_fn fn = (silt_entry_fn)(uintptr_t)exec_mem;
         *out_result = fn(&ctx);
     } else if (j == 1) {
         *out_trapped = 1;
@@ -215,12 +219,12 @@ int silt_exec_a64_blob_ext(
 
     g_stdout_buf = NULL;
     g_stdout_len = NULL;
-    free(cap_pool);
-    free(heap_meta);
-    free(heap_arena);
-    free(rw_buf);
-    free(ro_buf);
-    munmap(exec_mem, alloc_code);
+    free((void *)(uintptr_t)cap_pool);
+    free((void *)(uintptr_t)heap_meta);
+    free((void *)(uintptr_t)heap_arena);
+    free((void *)(uintptr_t)rw_buf);
+    free((void *)(uintptr_t)ro_buf);
+    munmap((void *)(uintptr_t)exec_mem, alloc_code);
     return 0;
 #endif
 }
