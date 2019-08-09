@@ -2317,11 +2317,27 @@ fn emit_helper_heap_free(asm: &mut A64Assembler, h_trap: usize) -> usize {
 fn emit_helper_hostcall(asm: &mut A64Assembler, target: NativeTarget, h_trap: usize) -> usize {
     let start = asm.pos();
     if target == NativeTarget::DarwinCAbi {
-        // Forward (x0, x1, x2, x16=id, x28=ctx) to C host callback at [x28, #CTX_HOST_CB]
+        // Forward (x0, x1, x2, x16=id, x28=ctx) to C host callback at [x28, #CTX_HOST_CB].
+        // Save all AAPCS64 caller-saved registers holding Silt GPRs (r1..r7, r9..r15) so C FFI
+        // cannot clobber caller Silt state across `hostcall`.
         asm.stp_pre(X29_FP, X30_LR, XZR_SP, -16);
+        asm.stp_pre(X1, X2, XZR_SP, -16);
+        asm.stp_pre(X3, 4, XZR_SP, -16);
+        asm.stp_pre(5, 6, XZR_SP, -16);
+        asm.stp_pre(7, 9, XZR_SP, -16);
+        asm.stp_pre(10, 11, XZR_SP, -16);
+        asm.stp_pre(12, 13, XZR_SP, -16);
+        asm.stp_pre(14, 15, XZR_SP, -16);
         asm.mov_reg(X3, X16);
         asm.ldr_u64_imm(X16, X28, CTX_HOST_CB);
         asm.blr(X16);
+        asm.ldp_post(14, 15, XZR_SP, 16);
+        asm.ldp_post(12, 13, XZR_SP, 16);
+        asm.ldp_post(10, 11, XZR_SP, 16);
+        asm.ldp_post(7, 9, XZR_SP, 16);
+        asm.ldp_post(5, 6, XZR_SP, 16);
+        asm.ldp_post(X3, 4, XZR_SP, 16);
+        asm.ldp_post(X1, X2, XZR_SP, 16);
         asm.ldp_post(X29_FP, X30_LR, XZR_SP, 16);
         asm.ret(X30_LR);
         return start;
@@ -2337,7 +2353,7 @@ fn emit_helper_hostcall(asm: &mut A64Assembler, target: NativeTarget, h_trap: us
     let o1 = u32::from_le_bytes(asm.code[not_exit..not_exit + 4].try_into().unwrap());
     asm.patch_u32(not_exit, patch_branch_bits(o1, (p1 - not_exit) as i32));
 
-    // id == 1 (write): validate Cap in X1, extract host_base + (bit_offset >> 3)
+    // id == 1 (write): validate Cap in X1, extract host_base + (bit_offset >> 3), preserve X1
     asm.cmp_imm(X16, 1);
     let not_write = asm.b_cond_off(a64_cond(Cond::Ne), 0);
     asm.lsr_imm(X16, X1, 56);
@@ -2348,6 +2364,7 @@ fn emit_helper_hostcall(asm: &mut A64Assembler, target: NativeTarget, h_trap: us
     let pw = asm.pos();
     let ow = u32::from_le_bytes(asm.code[wr_ok..wr_ok + 4].try_into().unwrap());
     asm.patch_u32(wr_ok, patch_branch_bits(ow, (pw - wr_ok) as i32));
+    asm.stp_pre(X1, X17, XZR_SP, -16);
     asm.ubfx(X16, X1, 0, 56);
     asm.ldr_u64_imm(X17, X16, 0);
     asm.ldr_u64_imm(X8, X16, 8);
@@ -2355,14 +2372,16 @@ fn emit_helper_hostcall(asm: &mut A64Assembler, target: NativeTarget, h_trap: us
     asm.add_reg(X1, X17, X8);
     asm.movz(X8, 64, 0);
     asm.svc(0);
+    asm.ldp_post(X1, X17, XZR_SP, 16);
     asm.ret(X30_LR);
     let p2 = asm.pos();
     let o2 = u32::from_le_bytes(asm.code[not_write..not_write + 4].try_into().unwrap());
     asm.patch_u32(not_write, patch_branch_bits(o2, (p2 - not_write) as i32));
 
-    // id == 2 (read): validate Cap in X1
+    // id == 2 (read): validate Cap in X1, preserve X1
     asm.cmp_imm(X16, 2);
     let not_read = asm.b_cond_off(a64_cond(Cond::Ne), 0);
+    asm.stp_pre(X1, X17, XZR_SP, -16);
     asm.ubfx(X16, X1, 0, 56);
     asm.ldr_u64_imm(X17, X16, 0);
     asm.ldr_u64_imm(X8, X16, 8);
@@ -2370,6 +2389,7 @@ fn emit_helper_hostcall(asm: &mut A64Assembler, target: NativeTarget, h_trap: us
     asm.add_reg(X1, X17, X8);
     asm.movz(X8, 63, 0);
     asm.svc(0);
+    asm.ldp_post(X1, X17, XZR_SP, 16);
     asm.ret(X30_LR);
     let p3 = asm.pos();
     let o3 = u32::from_le_bytes(asm.code[not_read..not_read + 4].try_into().unwrap());
