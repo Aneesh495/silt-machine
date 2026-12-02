@@ -1,0 +1,15 @@
+digraph A64Lowering {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.42, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt-1 to AArch64 Direct Native Lowering"];
+  node [shape=box, style="rounded,filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Helvetica"];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  sltx [label=".sltx Verified\nInstruction Stream"];
+  regmap [label="Direct Register Mapping\nr0..r24 -> x0..x15, x19..x27\nx28 = SiltNativeCtx*"];
+  alu [label="Width-Typed ALU & Bitfields\nUBFM / SBFM / BFM / ADDS / SUBS"];
+  cap [label="Inline Cap Guards\nTag 0x5A + Gen + Perm + Bounds"];
+  a64 [label="Original A64 Encoder\n(Verified vs llvm-mc)"];
+  out [label="Linux ELF64 (ET_EXEC / ET_REL)\nor Darwin AAPCS64 Blob"];
+
+  sltx -> regmap -> alu -> a64 -> out;
+  regmap -> cap -> a64;
+}
