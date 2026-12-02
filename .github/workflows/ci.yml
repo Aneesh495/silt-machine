@@ -1,0 +1,62 @@
+name: Silt CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-and-c17-linux-x86:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Graphviz and C toolchain
+        run: sudo apt-get update && sudo apt-get install -y graphviz gcc binutils
+      - name: Build and test workspace
+        run: cargo test --workspace
+      - name: Compile C17 seed and runtime
+        run: |
+          cc -std=c17 -Wall -Wextra -Werror -O2 c_abi/bootstrap_seed.c -o bootstrap_seed
+          cc -std=c17 -Wall -Wextra -Werror -c -O2 c_abi/silt_runtime.c -o silt_runtime.o
+          rm -f bootstrap_seed silt_runtime.o
+
+  linux-aarch64-elf-exec:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y gcc binutils
+      - name: Run full Rust + AArch64 hardware test suite
+        run: cargo test --workspace
+      - name: Build release CLI and execute emitted Linux ELF64 ET_EXEC natively
+        run: |
+          cargo build --release -p silt-cli
+          mkdir -p /tmp/silt_ci
+          cat > /tmp/silt_ci/hello.silt <<'EOF'
+          .global _start
+          .rodata
+          msg: .ascii "linux-arm64-elf-ok\n"
+          .text
+          _start:
+            adr r1, msg
+            movi r0, #1
+            movi r2, #19
+            hostcall #1
+            movi r0, #42
+            halt
+          EOF
+          target/release/silt assemble /tmp/silt_ci/hello.silt -o /tmp/silt_ci/hello.sltx
+          target/release/silt verify /tmp/silt_ci/hello.sltx
+          target/release/silt native /tmp/silt_ci/hello.sltx -o /tmp/silt_ci/hello.elf
+          target/release/silt verify /tmp/silt_ci/hello.elf
+          chmod +x /tmp/silt_ci/hello.elf
+          set +e
+          OUT=$(/tmp/silt_ci/hello.elf)
+          RC=$?
+          set -e
+          echo "ELF stdout=$OUT exit=$RC"
+          test "$RC" -eq 42
+          test "$OUT" = "linux-arm64-elf-ok"
