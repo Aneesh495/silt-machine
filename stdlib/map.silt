@@ -1,0 +1,235 @@
+; Standard library: capability-safe open-addressing hash map (bytes slice key -> u64 val).
+; Map header (256 bits = 32 bytes):
+;   +0   bits: slots_cap (BitCap to array of nbuckets * 32B Entry structs)
+;   +64  bits: cap_buckets (u64, power of 2)
+;   +128 bits: count (u64)
+;   +192 bits: mask (cap_buckets - 1)
+; Entry layout (256 bits = 32 bytes):
+;   +0   bits: key_cap (BitCap, owned heap copy)
+;   +64  bits: key_len (u64)
+;   +128 bits: val (u64)
+;   +192 bits: state (0=empty, 1=occupied)
+
+.global std_map_new
+.global std_map_free
+.global std_map_len
+.global std_map_put
+.global std_map_get
+.global std_map_contains
+
+.extern std_int_fnv1a64
+.extern std_mem_eq
+
+.text
+
+; std_map_new(r0 = min_buckets) -> r0 = Map cap
+std_map_new:
+    enter #0, #3
+    movi r16, #16
+.smn_pow2:
+    cmp.w64 r16, r0
+    b.hs .smn_alloc
+    shli.w64 r16, r16, #1
+    b .smn_pow2
+.smn_alloc:
+    movi r0, #256
+    heap.alloc r17, r0
+    shli.w64 r0, r16, #8 ; nbuckets * 256 bits
+    heap.alloc r18, r0
+    stcap r18, [r17, #0]
+    stbit.w64 r16, [r17, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r17, #128]
+    subi.w64 r2, r16, #1
+    stbit.l.w64 r2, [r17, #192]
+    mov.s r0, r17
+    leave #0, #3
+    ret
+
+; std_map_free(r0 = Map cap)
+std_map_free:
+    enter #0, #4
+    mov.s r16, r0
+    ldcap r17, [r16, #0]
+    ldbit.u.w64 r18, [r16, #64]
+    mov.s r19, zr
+.smf_loop:
+    cmp.w64 r19, r18
+    b.hs .smf_done
+    shli.w64 r0, r19, #8
+    cap.off r1, r17, r0
+    ldbit.l.w64 r2, [r1, #192]
+    cbz r2, .smf_next
+    ldcap r3, [r1, #0]
+    heap.free r3
+.smf_next:
+    addi.w64 r19, r19, #1
+    b .smf_loop
+.smf_done:
+    heap.free r17
+    heap.free r16
+    leave #0, #4
+    ret
+
+std_map_len:
+    ldbit.l.w64 r0, [r0, #128]
+    ret
+
+; Internal rehash(r0 = map_cap)
+std_map_rehash:
+    enter #0, #8
+    mov.s r16, r0
+    ldcap r17, [r16, #0]        ; old slots
+    ldbit.u.w64 r18, [r16, #64] ; old cap
+    shli.w64 r19, r18, #1       ; new cap
+    shli.w64 r0, r19, #8
+    heap.alloc r20, r0          ; new slots
+    stcap r20, [r16, #0]
+    stbit.w64 r19, [r16, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r16, #128]
+    subi.w64 r21, r19, #1
+    stbit.l.w64 r21, [r16, #192]
+
+    mov.s r22, zr
+.smr_loop:
+    cmp.w64 r22, r18
+    b.hs .smr_done
+    shli.w64 r0, r22, #8
+    cap.off r23, r17, r0
+    ldbit.l.w64 r1, [r23, #192]
+    cbz r1, .smr_next
+    ldcap r1, [r23, #0]
+    ldbit.u.w64 r2, [r23, #64]
+    ldbit.l.w64 r3, [r23, #128]
+    ; Insert directly without extra copy, then free old key copy inside put?
+    ; Simpler: call std_map_put then free old key copy
+    mov.s r0, r16
+    call std_map_put
+    ldcap r1, [r23, #0]
+    heap.free r1
+.smr_next:
+    addi.w64 r22, r22, #1
+    b .smr_loop
+.smr_done:
+    heap.free r17
+    leave #0, #8
+    ret
+
+; std_map_put(r0 = map_cap, r1 = key_cap, r2 = key_len, r3 = val)
+std_map_put:
+    enter #0, #10
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r19, r3
+
+    ; Rehash if (count + 1) * 2 > cap_buckets
+    ldbit.l.w64 r4, [r16, #128]
+    addi.w64 r4, r4, #1
+    shli.w64 r4, r4, #1
+    ldbit.u.w64 r5, [r16, #64]
+    cmp.w64 r4, r5
+    b.ls .smp_go
+    mov.s r0, r16
+    call std_map_rehash
+
+.smp_go:
+    mov.s r0, r17
+    mov.s r1, r18
+    call std_int_fnv1a64
+    ldbit.l.w64 r20, [r16, #192] ; mask
+    and.w64.wrap r21, r0, r20    ; idx = hash & mask
+    ldcap r22, [r16, #0]         ; slots
+.smp_probe:
+    shli.w64 r0, r21, #8
+    cap.off r23, r22, r0
+    ldbit.l.w64 r1, [r23, #192]
+    cbz r1, .smp_insert
+    ldbit.u.w64 r2, [r23, #64]
+    cmp.w64 r2, r18
+    b.ne .smp_next
+    ldcap r0, [r23, #0]
+    mov.s r1, r17
+    mov.s r2, r18
+    call std_mem_eq
+    cbnz r0, .smp_update
+.smp_next:
+    addi.w64 r21, r21, #1
+    and.w64.wrap r21, r21, r20
+    b .smp_probe
+
+.smp_update:
+    stbit.l.w64 r19, [r23, #128]
+    leave #0, #10
+    ret
+
+.smp_insert:
+    ; Heap-copy key bytes (min 8 bits)
+    shli.w64 r0, r18, #3
+    cmpi.w64 r0, #8
+    b.hs .smp_kalloc
+    movi r0, #8
+.smp_kalloc:
+    heap.alloc r24, r0
+    shli.w64 r1, r18, #3
+    cbz r1, .smp_kzero
+    bitslice.copy r24, r17, r1
+.smp_kzero:
+    stcap r24, [r23, #0]
+    stbit.w64 r18, [r23, #64]
+    stbit.l.w64 r19, [r23, #128]
+    movi r2, #1
+    stbit.l.w64 r2, [r23, #192]
+    ldbit.l.w64 r3, [r16, #128]
+    addi.w64 r3, r3, #1
+    stbit.l.w64 r3, [r16, #128]
+    leave #0, #10
+    ret
+
+; std_map_get(r0 = map_cap, r1 = key_cap, r2 = key_len) -> r0 = 1 if found else 0, r1 = val
+std_map_get:
+    enter #0, #8
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r0, r17
+    mov.s r1, r18
+    call std_int_fnv1a64
+    ldbit.l.w64 r19, [r16, #192] ; mask
+    and.w64.wrap r20, r0, r19    ; idx
+    ldcap r21, [r16, #0]
+.smg_probe:
+    shli.w64 r0, r20, #8
+    cap.off r22, r21, r0
+    ldbit.l.w64 r1, [r22, #192]
+    cbz r1, .smg_miss
+    ldbit.u.w64 r2, [r22, #64]
+    cmp.w64 r2, r18
+    b.ne .smg_next
+    ldcap r0, [r22, #0]
+    mov.s r1, r17
+    mov.s r2, r18
+    call std_mem_eq
+    cbnz r0, .smg_hit
+.smg_next:
+    addi.w64 r20, r20, #1
+    and.w64.wrap r20, r20, r19
+    b .smg_probe
+.smg_hit:
+    movi r0, #1
+    ldbit.l.w64 r1, [r22, #128]
+    leave #0, #8
+    ret
+.smg_miss:
+    mov.s r0, zr
+    mov.s r1, zr
+    leave #0, #8
+    ret
+
+; std_map_contains(r0 = map_cap, r1 = key_cap, r2 = key_len) -> r0 = 1/0
+std_map_contains:
+    enter #0, #1
+    call std_map_get
+    leave #0, #1
+    ret
