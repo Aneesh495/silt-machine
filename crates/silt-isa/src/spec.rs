@@ -115,7 +115,7 @@ pub fn opcode_spec_table() -> Vec<OpcodeSpec> {
         spec("trap", "sys", ParcelWidth::W32, 0x39, "[23:8]=code", "Trap(ExplicitTrap(code))", Instruction::Trap { code: 42 }, "e5 2a 00 00"),
         spec("cbz", "branch", ParcelWidth::W32, 0x3A, "[31:13]=simm19, [12:8]=rt", "if R[rt] == 0 PC <- PC + 2*sext19(simm19)", Instruction::Cbz { rt: r1, offset_bytes: 12 }, "e9 c1 00 00"),
         spec("cbnz", "branch", ParcelWidth::W32, 0x3B, "[31:13]=simm19, [12:8]=rt", "if R[rt] != 0 PC <- PC + 2*sext19(simm19)", Instruction::Cbnz { rt: r1, offset_bytes: 12 }, "ed c1 00 00"),
-        spec("adr.m", "addr", ParcelWidth::W32, 0x3C, "[31:13]=simm19, [12:8]=rd", "R[rd] <- cap(PC + 2*sext19(simm19))", Instruction::AdrM { rd: r1, offset_bytes: 16 }, "f1 01 01 00"),
+        spec("adr.m", "addr", ParcelWidth::W32, 0x3C, "[31:13]=simm19, [12:8]=rd", "R[rd] <- cap(PC + sext19(simm19))", Instruction::AdrM { rd: r1, offset_bytes: 16 }, "f1 01 02 00"),
 
         // 48-bit long class
         spec("b.l", "branch_l", ParcelWidth::W48, 0x00, "[47:16]=simm32, [15:8]=0, [7:2]=0, [1:0]=10", "PC <- PC + 2*sext32(simm32)", Instruction::BranchL { offset_bytes: 0x20000 }, "02 00 00 00 01 00"),
@@ -123,13 +123,13 @@ pub fn opcode_spec_table() -> Vec<OpcodeSpec> {
         spec("call.l", "branch_l", ParcelWidth::W48, 0x02, "[47:16]=simm32", "LR <- PC + 6; PC <- PC + 2*sext32(simm32)", Instruction::CallL { offset_bytes: 0x20000 }, "0a 00 00 00 01 00"),
         spec("tail.l", "branch_l", ParcelWidth::W48, 0x03, "[47:16]=simm32", "PC <- PC + 2*sext32(simm32)", Instruction::TailL { offset_bytes: 0x20000 }, "0e 00 00 00 01 00"),
         spec("movi32", "imm_l", ParcelWidth::W48, 0x04, "[47:16]=imm32, [13]=sext, [12:8]=rd", "R[rd] <- zext/sext(imm32)", Instruction::Movi32 { rd: r1, sext: false, imm32: 0x1234_5678 }, "12 01 78 56 34 12"),
-        spec("adr.l", "addr_l", ParcelWidth::W48, 0x05, "[47:16]=simm32, [12:8]=rd", "R[rd] <- cap(PC + 2*sext32(simm32))", Instruction::AdrL { rd: r1, offset_bytes: 0x20000 }, "16 01 00 00 01 00"),
+        spec("adr.l", "addr_l", ParcelWidth::W48, 0x05, "[47:16]=simm32, [12:8]=rd", "R[rd] <- cap(PC + sext32(simm32))", Instruction::AdrL { rd: r1, offset_bytes: 0x20000 }, "16 01 00 00 02 00"),
         spec("ldbit.l", "bitmem_l", ParcelWidth::W48, 0x06, "[47:27]=simm21, [26:21]=w_m1, [20:16]=base, [12:8]=rt", "R[rt] <- zext(mem_bits(R[base], simm21, W))", Instruction::LdBitL { rt: r1, base: r2, width: Width::W16, bit_off: 1024 }, "1a 01 e2 01 20 00"),
         spec("stbit.l", "bitmem_l", ParcelWidth::W48, 0x07, "[47:27]=simm21, [26:21]=w_m1, [20:16]=base, [12:8]=rt", "mem_bits(R[base], simm21, W) <- R[rt][W-1:0]", Instruction::StBitL { rt: r1, base: r2, width: Width::W16, bit_off: 1024 }, "1e 01 e2 01 20 00"),
 
         // 64-bit extended class
         spec("movi48", "imm_x", ParcelWidth::W64, 0x00, "[63:16]=imm48, [13]=sext, [12:8]=rd", "R[rd] <- zext/sext(imm48)", Instruction::Movi48 { rd: r1, sext: false, imm48: 0x1234_5678_9ABC }, "03 01 bc 9a 78 56 34 12"),
-        spec("adrp.x", "addr_x", ParcelWidth::W64, 0x01, "[63:16]=simm48, [12:8]=rd", "R[rd] <- cap(PC + 2*sext48(simm48))", Instruction::AdrpX { rd: r1, offset_bytes: 0x1_0000_0000 }, "07 01 00 00 00 80 00 00"),
+        spec("adrp.x", "addr_x", ParcelWidth::W64, 0x01, "[63:16]=simm48, [12:8]=rd", "R[rd] <- cap(PC + sext48(simm48))", Instruction::AdrpX { rd: r1, offset_bytes: 0x1_0000_0000 }, "07 01 00 00 00 00 01 00"),
         spec("bitslice.copy", "bitmem_x", ParcelWidth::W64, 0x02, "[22:18]=bits, [17:13]=src, [12:8]=dst", "copy R[bits] bits from R[src] to R[dst]", Instruction::BitSliceCopy { dst_cap: r1, src_cap: r2, bits_reg: r3 }, "0b 41 0c 00 00 00 00 00"),
         spec("capmode", "sys_x", ParcelWidth::W64, 0x03, "[8]=unchecked, [7:2]=3, [1:0]=11", "Mode <- unchecked ? Unchecked : Safe", Instruction::CapModeSet { unchecked: true }, "0f 01 00 00 00 00 00 00"),
     ]

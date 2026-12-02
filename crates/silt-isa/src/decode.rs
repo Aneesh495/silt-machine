@@ -449,7 +449,7 @@ fn decode32(w32: u32) -> Result<Instruction, IsaError> {
         }),
         0x3C => Ok(Instruction::AdrM {
             rd: reg(bits(w, 8, 5)),
-            offset_bytes: sxt_parcel_off(bits(w, 13, 19), 19),
+            offset_bytes: sign_extend(bits(w, 13, 19), 19).unwrap() as i32,
         }),
         0x3D..=0x3F => Err(IsaError::ReservedEncoding("reserved 32-bit opcode family")),
         _ => unreachable!(),
@@ -502,7 +502,7 @@ fn decode48(w: u64) -> Result<Instruction, IsaError> {
             }
             Ok(Instruction::AdrL {
                 rd: reg(bits(w, 8, 5)),
-                offset_bytes: sxt_parcel_off(bits(w, 16, 32), 32),
+                offset_bytes: sign_extend(bits(w, 16, 32), 32).unwrap() as i32,
             })
         }
         0x06 | 0x07 => {
@@ -542,7 +542,7 @@ fn decode64(w: u64) -> Result<Instruction, IsaError> {
             }
             Ok(Instruction::AdrpX {
                 rd: reg(bits(w, 8, 5)),
-                offset_bytes: sign_extend(bits(w, 16, 48), 48).unwrap() * 2,
+                offset_bytes: sign_extend(bits(w, 16, 48), 48).unwrap(),
             })
         }
         0x02 => {

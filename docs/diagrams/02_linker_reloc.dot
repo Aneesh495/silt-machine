@@ -1,0 +1,15 @@
+digraph LinkerReloc {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.45, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt Relaxation, Linking, and Static Verification"];
+  node [shape=box, style="rounded,filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Helvetica"];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  src [label=".silt Source"];
+  mac [label="Macro Expander\n(depth<=32)"];
+  rel [label="Monotonic Relaxer\n(W16 -> W32 -> W48)"];
+  slto [label=".slto Modules\n(CRC32 + Relocs)"];
+  link [label="Linker & Relocator\n(Overlap + Boundary Check)"];
+  sltx [label=".sltx Executable\n(CRC32 + SHA-256)"];
+  ver [label="Static Verifier\n(Opcodes + Jumps + Caps)"];
+
+  src -> mac -> rel -> slto -> link -> sltx -> ver;
+}
