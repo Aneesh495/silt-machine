@@ -141,14 +141,13 @@ impl ReferenceVm {
             return Err(TrapReason::FuelExhausted);
         }
         let pc_usize = usize::try_from(self.pc).map_err(|_| TrapReason::InvalidInstructionPointer)?;
-        if !self.code_boundaries.contains(&pc_usize) {
-            return Err(TrapReason::InvalidJumpTarget);
-        }
-
         let (instr, ilen) = {
             let code = &self.mem.regions[REGION_TEXT as usize].bytes;
             if pc_usize >= code.len() {
                 return Err(TrapReason::InvalidInstructionPointer);
+            }
+            if !self.code_boundaries.contains(&pc_usize) {
+                return Err(TrapReason::InvalidJumpTarget);
             }
             decode(&code[pc_usize..]).map_err(|_| TrapReason::ReservedOpcode)?
         };
