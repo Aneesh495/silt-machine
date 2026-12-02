@@ -1,0 +1,796 @@
+; Self-hosting multi-module Silt linker, relocation patcher, and .sltx serializer.
+
+.global sh_link_and_write_sltx
+
+.extern sh_buf_new
+.extern sh_buf_push_u8
+.extern sh_buf_push_u16
+.extern sh_buf_push_u32
+.extern sh_buf_push_u64
+.extern sh_buf_push_bytes
+.extern sh_buf_data
+.extern sh_buf_len
+.extern sh_buf_set_u32
+.extern sh_buf_set_u16
+.extern sh_vec_new
+.extern sh_vec_len
+.extern sh_vec_push_slot
+.extern sh_vec_get_slot
+.extern sh_mod_get_cap
+.extern sh_symtab_find
+.extern sh_streq
+.extern sh_crc32
+.extern sh_sha256
+.extern sh_write_file
+.extern sh_die
+
+.text
+
+sh_align_up:
+    cmpi.w64 r1, #1
+    b.ls .au_done
+    add.w64.wrap r0, r0, r1
+    subi.w64 r0, r0, #1
+    subi.w64 r1, r1, #1
+    not.w64 r1, r1
+    and.w64.wrap r0, r0, r1
+.au_done:
+    ret
+
+; Patch PC-relative or Abs relocation in buffer `buf_cap` at `site_off`:
+; r0=buf_cap, r1=site_off, r2=kind(0..4), r3=rel_delta, r4=abs_val
+sh_patch_reloc:
+    enter #0, #5
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r19, r3
+    mov.s r20, r4
+    call sh_buf_data
+    mov.s r16, r0 ; raw data cap
+
+    cmpi.w32 r18, #3
+    b.eq .pr_abs32
+    cmpi.w32 r18, #4
+    b.eq .pr_abs64
+
+    ; PC-relative instruction patching:
+    shli.w64 r5, r17, #3 ; bit_off of instruction
+    ; Check if Adr (doesn't divide delta by 2!) vs branch (parcel = delta >> 1)
+    ldbit.ux.w8 r6, [r16, r17, <<#3]
+    andi.w32 r7, r6, #3 ; wtag: 0=16b, 1=32b, 2=48b
+    sari.w64 r8, r19, #1 ; parcel offset
+    cbz r7, .pr_p16
+    cmpi.w32 r7, #1
+    b.eq .pr_p32
+    ; 48-bit: op6 = (byte0 >> 2) & 0x3f. If op6 == 5 (AdrL), use byte offset r19!
+    shri.w32 r9, r6, #2
+    andi.w32 r9, r9, #0x3f
+    cmpi.w32 r9, #5
+    b.ne .pr_p48_go
+    mov.s r8, r19
+.pr_p48_go:
+    addi.w64 r5, r5, #16
+    stbit.x.w32 r8, [r16, r5, <<#0]
+    leave #0, #5
+    ret
+
+.pr_p16:
+    shri.w32 r9, r6, #2
+    andi.w32 r9, r9, #0xf
+    cmpi.w32 r9, #0xd ; B.S
+    b.eq .pr_bs
+    ; BCC.S: [15:10] simm6
+    addi.w64 r5, r5, #10
+    stbit.x.w6 r8, [r16, r5, <<#0]
+    leave #0, #5
+    ret
+.pr_bs:
+    addi.w64 r5, r5, #6
+    stbit.x.w10 r8, [r16, r5, <<#0]
+    leave #0, #5
+    ret
+
+.pr_p32:
+    shri.w32 r9, r6, #2
+    andi.w32 r9, r9, #0x3f
+    cmpi.w32 r9, #0x31 ; BCC.M
+    b.eq .pr_bccm
+    cmpi.w32 r9, #0x3a ; CBZ
+    b.eq .pr_cbz
+    cmpi.w32 r9, #0x3b ; CBNZ
+    b.eq .pr_cbz
+    cmpi.w32 r9, #0x3c ; ADR.M
+    b.eq .pr_adrm
+    ; B.M / CALL.M / TAIL.M: [31:8] simm24
+    addi.w64 r5, r5, #8
+    stbit.x.w24 r8, [r16, r5, <<#0]
+    leave #0, #5
+    ret
+.pr_bccm:
+    addi.w64 r5, r5, #12
+    stbit.x.w20 r8, [r16, r5, <<#0]
+    leave #0, #5
+    ret
+.pr_adrm:
+    mov.s r8, r19
+.pr_cbz:
+    addi.w64 r5, r5, #13
+    stbit.x.w19 r8, [r16, r5, <<#0]
+    leave #0, #5
+    ret
+
+.pr_abs32:
+    stbit.x.w32 r20, [r16, r17, <<#3]
+    leave #0, #5
+    ret
+.pr_abs64:
+    stbit.x.w64 r20, [r16, r17, <<#3]
+    leave #0, #5
+    ret
+
+; Helper: write str(u16 len + bytes) to ByteBuf
+sh_buf_push_str16:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r1, r18
+    call sh_buf_push_u16
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, r18
+    call sh_buf_push_bytes
+    leave #0, #3
+    ret
+
+; Helper: write bytes_field(u32 len + bytes) to ByteBuf
+sh_buf_push_b32:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r1, r18
+    call sh_buf_push_u32
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, r18
+    call sh_buf_push_bytes
+    leave #0, #3
+    ret
+
+; sh_link_and_write_sltx(r0=mods_vec [ModIr caps], r1=entry_cap, r2=entry_len, r3=out_path_cap, r4=out_path_len)
+sh_link_and_write_sltx:
+    enter #0, #12
+    ; Save args + internal loop/vbase caps in a 448-bit stack frame:
+    ;   +0: mods_vec, +64: entry_cap, +128: entry_len, +192: out_path_cap, +256: out_path_len
+    ;   +320: vbase_cap, +384: loop_cap
+    movi r5, #448
+    stack.alloc r16, r5
+    stcap r0, [r16, #0]       ; mods_vec
+    stcap r1, [r16, #64]      ; entry_cap
+    stbit.l.w64 r2, [r16, #128] ; entry_len
+    movi r5, #192
+    cap.off r6, r16, r5
+    stcap r3, [r6, #0]        ; out_path_cap
+    stbit.l.w64 r4, [r16, #256] ; out_path_len
+    movi r5, #256
+    stack.alloc r7, r5
+    movi r5, #320
+    cap.off r6, r16, r5
+    stcap r7, [r6, #0]        ; vbase_cap
+    movi r5, #256
+    stack.alloc r7, r5
+    movi r5, #384
+    cap.off r6, r16, r5
+    stcap r7, [r6, #0]        ; loop_cap
+
+    mov.s r0, r0
+    call sh_vec_len
+    mov.s r17, r0 ; nmods
+
+    ; Placements array: 32 bytes per module (text_base, ro_base, rw_base, bss_base)
+    movi r0, #32
+    call sh_vec_new
+    mov.s r18, r0 ; placements vec
+
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r19, r0 ; linked .text
+    movi r0, #1024
+    call sh_buf_new
+    mov.s r20, r0 ; linked .rodata
+    movi r0, #1024
+    call sh_buf_new
+    mov.s r21, r0 ; linked .data
+    mov.s r22, zr ; linked bss_bytes
+    movi r23, #1  ; features = FEATURE_SAFE_CAP
+
+    ; Pass 1: concatenate sections across modules
+    mov.s r24, zr ; m = 0
+.lk_p1:
+    cmp.w64 r24, r17
+    b.hs .lk_p1_done
+    ldcap r0, [r16, #0]
+    mov.s r1, r24
+    call sh_vec_get_slot
+    ldcap r25, [r0, #0] ; mod
+
+    ldbit.l.w64 r3, [r25, #576]
+    cbz r3, .lk_no_unchk
+    orri.w32 r23, r23, #2
+.lk_no_unchk:
+
+    mov.s r0, r18
+    call sh_vec_push_slot
+    mov.s r26, r0 ; placement slot
+
+    ; Pad .text to 2B
+.lk_pad_t:
+    mov.s r0, r19
+    call sh_buf_len
+    andi.w64 r1, r0, #1
+    cbz r1, .lk_copy_t
+    mov.s r0, r19
+    mov.s r1, zr
+    call sh_buf_push_u8
+    b .lk_pad_t
+.lk_copy_t:
+    mov.s r0, r19
+    call sh_buf_len
+    stbit.w64 r0, [r26, #0]
+    mov.s r0, r25
+    movi r1, #832
+    call sh_mod_get_cap
+    mov.s r27, r0 ; mod text_bytes_buf
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r27
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r19
+    call sh_buf_push_bytes
+
+    ; Pad .rodata to 16B
+.lk_pad_ro:
+    mov.s r0, r20
+    call sh_buf_len
+    andi.w64 r1, r0, #15
+    cbz r1, .lk_copy_ro
+    mov.s r0, r20
+    mov.s r1, zr
+    call sh_buf_push_u8
+    b .lk_pad_ro
+.lk_copy_ro:
+    mov.s r0, r20
+    call sh_buf_len
+    stbit.w64 r0, [r26, #64]
+    ldcap r27, [r25, #64] ; mod rodata_buf
+    mov.s r0, r27
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r27
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r20
+    call sh_buf_push_bytes
+
+    ; Pad .data to 16B
+.lk_pad_rw:
+    mov.s r0, r21
+    call sh_buf_len
+    andi.w64 r1, r0, #15
+    cbz r1, .lk_copy_rw
+    mov.s r0, r21
+    mov.s r1, zr
+    call sh_buf_push_u8
+    b .lk_pad_rw
+.lk_copy_rw:
+    mov.s r0, r21
+    call sh_buf_len
+    stbit.l.w64 r0, [r26, #128]
+    mov.s r0, r25
+    movi r1, #128
+    call sh_mod_get_cap
+    mov.s r27, r0
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r27
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r21
+    call sh_buf_push_bytes
+
+    ; Align bss_bytes to 16B
+    mov.s r0, r22
+    movi r1, #16
+    call sh_align_up
+    stbit.l.w64 r0, [r26, #192]
+    ldbit.l.w64 r1, [r25, #512]
+    add.w64.wrap r22, r0, r1
+
+    addi.w64 r24, r24, #1
+    b .lk_p1
+.lk_p1_done:
+
+    ; Compute virtual section bases: text=0, rodata=align4096(text), data=align4096(rodata+ro_len), bss=align4096(data+rw_len)
+    movi r0, #48
+    call sh_vec_new
+    mov.s r27, r0 ; all_syms
+
+    ; Pass 2: gather all symbols with adjusted section offsets
+    mov.s r24, zr
+.lk_p2:
+    cmp.w64 r24, r17
+    b.hs .lk_p2_done
+    mov.s r0, r18
+    mov.s r1, r24
+    call sh_vec_get_slot
+    mov.s r26, r0 ; placement
+    ldcap r0, [r16, #0]
+    mov.s r1, r24
+    call sh_vec_get_slot
+    ldcap r25, [r0, #0] ; mod
+    mov.s r0, r25
+    movi r1, #192
+    call sh_mod_get_cap
+    mov.s r4, r0 ; mod syms
+    call sh_vec_len
+    mov.s r5, r0 ; nsyms
+    mov.s r6, zr ; si
+    ; save mod_syms state in loop_cap ([r16, +384]): [0]=mod_syms, [64]=src_sym, [128]=nsyms, [192]=si
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    stcap r4, [r7, #0]
+    stbit.l.w64 r5, [r7, #128]
+    stbit.l.w64 r6, [r7, #192]
+.lk_p2_sym:
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    ldbit.l.w64 r6, [r7, #192]
+    ldbit.l.w64 r5, [r7, #128]
+    cmp.w64 r6, r5
+    b.hs .lk_p2_next_mod
+    ldcap r0, [r7, #0]
+    mov.s r1, r6
+    call sh_vec_get_slot
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    stcap r0, [r7, #64] ; src sym
+    mov.s r0, r27
+    call sh_vec_push_slot
+    mov.s r8, r0 ; dst sym
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    ldcap r9, [r7, #64]
+    ldcap r1, [r9, #0]
+    stcap r1, [r8, #0]
+    ldbit.u.w64 r1, [r9, #64]
+    stbit.w64 r1, [r8, #64]
+    ldbit.l.w64 r2, [r9, #128] ; sec
+    stbit.l.w64 r2, [r8, #128]
+    ldbit.l.w64 r3, [r9, #192] ; local off
+    ; add placement base
+    cmpi.w32 r2, #0
+    b.eq .p2_t
+    cmpi.w32 r2, #1
+    b.eq .p2_ro
+    cmpi.w32 r2, #2
+    b.eq .p2_rw
+    ldbit.l.w64 r1, [r26, #192]
+    b .p2_add
+.p2_t:
+    ldbit.u.w64 r1, [r26, #0]
+    b .p2_add
+.p2_ro:
+    ldbit.u.w64 r1, [r26, #64]
+    b .p2_add
+.p2_rw:
+    ldbit.l.w64 r1, [r26, #128]
+.p2_add:
+    add.w64.wrap r3, r3, r1
+    stbit.l.w64 r3, [r8, #192]
+    ldbit.l.w64 r1, [r9, #256]
+    stbit.l.w64 r1, [r8, #256] ; binding
+    stbit.l.w64 r24, [r8, #320] ; mod_id
+
+    ldbit.l.w64 r6, [r7, #192]
+    addi.w64 r6, r6, #1
+    stbit.l.w64 r6, [r7, #192]
+    b .lk_p2_sym
+.lk_p2_next_mod:
+    addi.w64 r24, r24, #1
+    b .lk_p2
+.lk_p2_done:
+
+    ; Compute section virtual bases in vbase_cap ([r16, +320])
+    movi r9, #320
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0] ; [0]=text_vb(0), [64]=ro_vb, [128]=rw_vb, [192]=bss_vb
+    mov.s r0, zr
+    stbit.w64 r0, [r7, #0]
+    mov.s r0, r19
+    call sh_buf_len
+    movi r1, #4096
+    call sh_align_up
+    movi r9, #320
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    stbit.w64 r0, [r7, #64] ; rodata_vbase
+    mov.s r8, r0
+    mov.s r0, r20
+    call sh_buf_len
+    add.w64.wrap r0, r8, r0
+    movi r1, #4096
+    call sh_align_up
+    movi r9, #320
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    stbit.l.w64 r0, [r7, #128] ; data_vbase
+    mov.s r8, r0
+    mov.s r0, r21
+    call sh_buf_len
+    add.w64.wrap r0, r8, r0
+    movi r1, #4096
+    call sh_align_up
+    movi r9, #320
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    stbit.l.w64 r0, [r7, #192] ; bss_vbase
+
+    ; Pass 3: apply all relocations across all modules
+    mov.s r24, zr
+.lk_p3:
+    cmp.w64 r24, r17
+    b.hs .lk_p3_done
+    mov.s r0, r18
+    mov.s r1, r24
+    call sh_vec_get_slot
+    mov.s r26, r0 ; placement
+    ldcap r0, [r16, #0]
+    mov.s r1, r24
+    call sh_vec_get_slot
+    ldcap r25, [r0, #0] ; mod
+    mov.s r0, r25
+    movi r1, #256
+    call sh_mod_get_cap
+    mov.s r4, r0 ; mod relocs
+    call sh_vec_len
+    mov.s r5, r0
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r8, [r9, #0]
+    stcap r4, [r8, #0]
+    stbit.l.w64 r5, [r8, #128]
+    mov.s r0, zr
+    stbit.l.w64 r0, [r8, #192]
+.lk_p3_rel:
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r8, [r9, #0]
+    ldbit.l.w64 r6, [r8, #192]
+    ldbit.l.w64 r5, [r8, #128]
+    cmp.w64 r6, r5
+    b.hs .lk_p3_next_mod
+    ldcap r0, [r8, #0]
+    mov.s r1, r6
+    call sh_vec_get_slot
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r8, [r9, #0]
+    stcap r0, [r8, #64] ; rel
+
+    ; Resolve symbol: try mod_id == r24 first, then any global (mod_id=-1)
+    ldcap r1, [r0, #0]
+    ldbit.u.w64 r2, [r0, #64]
+    mov.s r0, r27
+    mov.s r3, r24
+    call sh_symtab_find
+    cmpi.w64 r0, #0
+    b.ge .p3_sym_found
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r8, [r9, #0]
+    ldcap r9, [r8, #64]
+    ldcap r1, [r9, #0]
+    ldbit.u.w64 r2, [r9, #64]
+    mov.s r0, r27
+    movi r3, #-1
+    call sh_symtab_find
+    cmpi.w64 r0, #0
+    b.ge .p3_sym_found
+    adr r0, msg_unres
+    call sh_die
+.p3_sym_found:
+    mov.s r1, r0
+    mov.s r0, r27
+    call sh_vec_get_slot
+    ldbit.l.w64 r2, [r0, #128] ; target sec
+    ldbit.l.w64 r3, [r0, #192] ; target sec_off
+    ; target_vaddr = vbase[sec] + sec_off + addend
+    movi r9, #320
+    cap.off r9, r16, r9
+    ldcap r7, [r9, #0]
+    shli.w32 r4, r2, #6
+    ldbit.ux.w64 r4, [r7, r4, <<#0]
+    add.w64.wrap r4, r4, r3
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r8, [r9, #0]
+    ldcap r9, [r8, #64]
+    ldbit.l.w64 r5, [r9, #320] ; addend
+    add.w64.wrap r4, r4, r5    ; target_vaddr
+
+    ; site_sec_off = placement[rel_sec] + rel.offset
+    ldbit.l.w64 r2, [r9, #128] ; rel_sec
+    ldbit.l.w64 r3, [r9, #192] ; rel.offset
+    cmpi.w32 r2, #0
+    b.eq .p3_s_t
+    cmpi.w32 r2, #1
+    b.eq .p3_s_ro
+    ldbit.l.w64 r5, [r26, #128]
+    mov.s r0, r21
+    b .p3_s_go
+.p3_s_t:
+    ldbit.u.w64 r5, [r26, #0]
+    mov.s r0, r19
+    b .p3_s_go
+.p3_s_ro:
+    ldbit.u.w64 r5, [r26, #64]
+    mov.s r0, r20
+.p3_s_go:
+    add.w64.wrap r1, r5, r3 ; site_sec_off
+    shli.w32 r5, r2, #6
+    ldbit.ux.w64 r5, [r7, r5, <<#0]
+    add.w64.wrap r5, r5, r1 ; site_vaddr
+    sub.w64.wrap r3, r4, r5 ; rel_delta
+    ldbit.l.w64 r2, [r9, #256]
+    bextu.w32 r2, r2, #0 ; kind
+    call sh_patch_reloc
+
+    movi r9, #384
+    cap.off r9, r16, r9
+    ldcap r8, [r9, #0]
+    ldbit.l.w64 r6, [r8, #192]
+    addi.w64 r6, r6, #1
+    stbit.l.w64 r6, [r8, #192]
+    b .lk_p3_rel
+.lk_p3_next_mod:
+    addi.w64 r24, r24, #1
+    b .lk_p3
+.lk_p3_done:
+
+    ; Look up entry symbol
+    mov.s r0, r27
+    ldcap r1, [r16, #64]
+    ldbit.l.w64 r2, [r16, #128]
+    movi r3, #-1
+    call sh_symtab_find
+    cmpi.w64 r0, #0
+    b.ge .lk_entry_ok
+    adr r0, msg_no_entry
+    call sh_die
+.lk_entry_ok:
+    mov.s r1, r0
+    mov.s r0, r27
+    call sh_vec_get_slot
+    ldbit.l.w64 r24, [r0, #192] ; entry_offset
+
+    ; Serialize .sltx payload
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r25, r0 ; payload_buf
+
+    mov.s r1, r23
+    call sh_buf_push_u32 ; features
+    mov.s r0, r25
+    mov.s r1, r24
+    call sh_buf_push_u64 ; entry_offset
+
+    mov.s r0, r19
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r19
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r25
+    call sh_buf_push_b32 ; text
+
+    mov.s r0, r20
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r20
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r25
+    call sh_buf_push_b32 ; rodata
+
+    mov.s r0, r21
+    call sh_buf_len
+    mov.s r2, r0
+    mov.s r0, r21
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r0, r25
+    call sh_buf_push_b32 ; data
+
+    mov.s r0, r25
+    mov.s r1, r22
+    call sh_buf_push_u64 ; bss_bytes
+
+    ; Symbols table
+    mov.s r0, r27
+    call sh_vec_len
+    mov.s r26, r0
+    mov.s r1, r26
+    mov.s r0, r25
+    call sh_buf_push_u32
+    mov.s r17, zr
+.lk_ser_sym:
+    cmp.w64 r17, r26
+    b.hs .lk_ser_srcmap
+    mov.s r0, r27
+    mov.s r1, r17
+    call sh_vec_get_slot
+    mov.s r18, r0
+    ldcap r1, [r18, #0]
+    ldbit.u.w64 r2, [r18, #64]
+    mov.s r0, r25
+    call sh_buf_push_str16
+    ldbit.l.w64 r1, [r18, #128]
+    mov.s r0, r25
+    call sh_buf_push_u8
+    ldbit.l.w64 r1, [r18, #192]
+    mov.s r0, r25
+    call sh_buf_push_u64
+    ldbit.l.w64 r1, [r18, #256]
+    mov.s r0, r25
+    call sh_buf_push_u8
+    mov.s r1, zr
+    mov.s r0, r25
+    call sh_buf_push_u64 ; size = 0
+    addi.w64 r17, r17, #1
+    b .lk_ser_sym
+
+.lk_ser_srcmap:
+    mov.s r0, r25
+    mov.s r1, zr
+    call sh_buf_push_u32 ; 0 srcmap entries (deterministic fixed point!)
+
+    ; Compute SHA-256 digest matching SiltExecutable::compute_digest:
+    ; features(4) + entry(8) + bss(8) + text_len(8)+text + ro_len(8)+ro + rw_len(8)+rw
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r26, r0
+    mov.s r1, r23
+    call sh_buf_push_u32
+    mov.s r0, r26
+    mov.s r1, r24
+    call sh_buf_push_u64
+    mov.s r0, r26
+    mov.s r1, r22
+    call sh_buf_push_u64
+
+    mov.s r0, r19
+    call sh_buf_len
+    mov.s r17, r0
+    mov.s r0, r26
+    mov.s r1, r17
+    call sh_buf_push_u64
+    mov.s r0, r19
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r2, r17
+    mov.s r0, r26
+    call sh_buf_push_bytes
+
+    mov.s r0, r20
+    call sh_buf_len
+    mov.s r17, r0
+    mov.s r0, r26
+    mov.s r1, r17
+    call sh_buf_push_u64
+    mov.s r0, r20
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r2, r17
+    mov.s r0, r26
+    call sh_buf_push_bytes
+
+    mov.s r0, r21
+    call sh_buf_len
+    mov.s r17, r0
+    mov.s r0, r26
+    mov.s r1, r17
+    call sh_buf_push_u64
+    mov.s r0, r21
+    call sh_buf_data
+    mov.s r1, r0
+    mov.s r2, r17
+    mov.s r0, r26
+    call sh_buf_push_bytes
+
+    movi r0, #256
+    stack.alloc r18, r0
+    mov.s r0, r26
+    call sh_buf_data
+    mov.s r19, r0
+    mov.s r0, r26
+    call sh_buf_len
+    mov.s r1, r0
+    mov.s r0, r19
+    mov.s r2, r18
+    call sh_sha256
+
+    mov.s r0, r25
+    mov.s r1, r18
+    movi r2, #32
+    call sh_buf_push_bytes
+
+    ; Compute CRC32 over payload_buf
+    mov.s r0, r25
+    call sh_buf_data
+    mov.s r19, r0
+    mov.s r0, r25
+    call sh_buf_len
+    mov.s r20, r0
+    mov.s r0, r19
+    mov.s r1, r20
+    call sh_crc32
+    mov.s r21, r0 ; crc32
+
+    ; Assemble final .sltx file buffer: 20B header + payload
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r22, r0
+    adr r1, sltx_magic
+    movi r2, #4
+    call sh_buf_push_bytes
+    mov.s r0, r22
+    movi r1, #1
+    call sh_buf_push_u16 ; fmt_maj = 1
+    mov.s r0, r22
+    mov.s r1, zr
+    call sh_buf_push_u16 ; fmt_min = 0
+    mov.s r0, r22
+    movi r1, #1
+    call sh_buf_push_u16 ; isa_maj = 1
+    mov.s r0, r22
+    mov.s r1, zr
+    call sh_buf_push_u16 ; isa_min = 0
+    mov.s r0, r22
+    mov.s r1, r21
+    call sh_buf_push_u32 ; crc32
+    mov.s r0, r22
+    mov.s r1, r20
+    call sh_buf_push_u32 ; payload_len
+    mov.s r0, r22
+    mov.s r1, r19
+    mov.s r2, r20
+    call sh_buf_push_bytes
+
+    ; Write out_path via hostcall
+    mov.s r0, r22
+    call sh_buf_data
+    mov.s r23, r0
+    mov.s r0, r22
+    call sh_buf_len
+    mov.s r3, r0
+    movi r0, #192
+    cap.off r1, r16, r0
+    ldcap r0, [r1, #0]
+    ldbit.l.w64 r1, [r16, #256]
+    mov.s r2, r23
+    call sh_write_file
+
+    leave #0, #12
+    ret
+
+.rodata
+sltx_magic:   .ascii "SLTX"
+msg_unres:    .asciz "unresolved symbol in linker\n"
+msg_no_entry: .asciz "entry symbol not found\n"
