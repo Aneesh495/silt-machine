@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+SILT="${SILT_BIN:-target/release/silt}"
+if [ ! -x "$SILT" ]; then
+    cargo build --release -p silt-cli
+fi
+
+OUT_DIR="${1:-target/bench}"
+mkdir -p "$OUT_DIR"
+
+python3 - "$SILT" "$OUT_DIR" << 'PY'
+import csv
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+silt_bin = sys.argv[1]
+out_dir = sys.argv[2]
+
+workloads = [
+    ("ex01_cross_byte", ["examples/01_cross_byte_parser.silt"]),
+    ("ex02_image_codec", ["examples/02_bitpack_image_codec.silt"]),
+    ("ex03_numeric_kernel", ["examples/03_numeric_kernel.silt"]),
+    ("ex06_universal_bf_vm", ["examples/06_universal_bf_vm.silt"]),
+    ("ex07_minsky_reduction", ["examples/07_minsky_reduction.silt"]),
+    ("ex10_huffman_bitstream", ["examples/10_huffman_bitstream.silt"]),
+    ("ex11_varint_leb128", ["examples/11_varint_leb128_codec.silt"]),
+    ("ex12_allocator_stress", ["examples/12_allocator_stress.silt"]),
+    ("stdlib_full", [
+        "stdlib/alloc.silt", "stdlib/bitbuf.silt", "stdlib/bytebuf.silt",
+        "stdlib/intops.silt", "stdlib/io.silt", "stdlib/map.silt",
+        "stdlib/parse.silt", "stdlib/test_stdlib.silt", "stdlib/utf8.silt",
+    ]),
+]
+
+rows = []
+with tempfile.TemporaryDirectory() as td:
+    for name, srcs in workloads:
+        sltx = os.path.join(td, f"{name}.sltx")
+        elf = os.path.join(td, f"{name}.elf")
+
+        t0 = time.perf_counter()
+        subprocess.check_call([silt_bin, "assemble", *srcs, "-o", sltx], stdout=subprocess.DEVNULL)
+        asm_ms = (time.perf_counter() - t0) * 1000.0
+        ver_out = subprocess.check_output([silt_bin, "verify", sltx], text=True).strip()
+
+        import re
+        m = re.search(r"insns=(\d+),\s*code=(\d+)B", ver_out)
+        insns = int(m.group(1)) if m else 0
+        code_bytes = int(m.group(2)) if m else 0
+
+        # Disassembly byte/parcel histogram vs fixed-width 32-bit baseline
+        fixed_32b_bytes = insns * 4
+        code_savings_pct = (1.0 - (code_bytes / fixed_32b_bytes)) * 100.0 if fixed_32b_bytes > 0 else 0.0
+
+        # Native ELF64 emission timing and code size (lowers already-linked .sltx)
+        t0 = time.perf_counter()
+        nat_out = subprocess.check_output([silt_bin, "native", sltx, "-o", elf], text=True).strip()
+        nat_ms = (time.perf_counter() - t0) * 1000.0
+        elf_bytes = os.path.getsize(elf)
+
+        # Measure ReferenceVm vs OptimizedVm wall time (3 warm iterations median)
+        def bench_vm(engine):
+            times = []
+            for _ in range(3):
+                s = time.perf_counter()
+                p = subprocess.run([silt_bin, "run", "--engine", engine, sltx], capture_output=True, text=True)
+                times.append((time.perf_counter() - s) * 1000.0)
+                if p.returncode != 0:
+                    raise RuntimeError(f"{engine} failed on {name}: {p.stderr}")
+            times.sort()
+            return times[1]
+
+        ref_ms = bench_vm("ref")
+        opt_ms = bench_vm("opt")
+
+        rows.append({
+            "workload": name,
+            "insns": insns,
+            "silt_code_bytes": code_bytes,
+            "fixed32_code_bytes": fixed_32b_bytes,
+            "code_density_savings_pct": round(code_savings_pct, 2),
+            "elf64_file_bytes": elf_bytes,
+            "assemble_ms": round(asm_ms, 2),
+            "native_lower_ms": round(nat_ms, 2),
+            "ref_vm_median_ms": round(ref_ms, 2),
+            "opt_vm_median_ms": round(opt_ms, 2),
+        })
+
+# Run built-in C17 hardware vs VM compute benchmark via cargo/silt if needed,
+# and also write structured CSV + JSON reports.
+csv_path = os.path.join(out_dir, "BENCHMARKS.csv")
+with open(csv_path, "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+    w.writeheader()
+    w.writerows(rows)
+
+json_path = os.path.join(out_dir, "BENCHMARKS.json")
+with open(json_path, "w") as f:
+    json.dump({"rows": rows}, f, indent=2)
+
+print(f"Wrote {csv_path} and {json_path}")
+print(f"{'workload':24s} {'insns':>6s} {'siltB':>7s} {'fix32B':>7s} {'save%':>7s} {'ref_ms':>7s} {'opt_ms':>7s}")
+for r in rows:
+    print(f"{r['workload']:24s} {r['insns']:6d} {r['silt_code_bytes']:7d} {r['fixed32_code_bytes']:7d} {r['code_density_savings_pct']:6.2f}% {r['ref_vm_median_ms']:7.2f} {r['opt_vm_median_ms']:7.2f}")
+PY
