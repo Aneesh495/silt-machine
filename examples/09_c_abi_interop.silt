@@ -1,0 +1,52 @@
+; Example 09: Native AArch64 C17 AAPCS64 Interop Target
+; Exercises capability-checked heap/stack bit-memory, .rodata stdout hostcall #1,
+; and scalar return code verified identically across ReferenceVm, OptimizedVm, and A64 C ABI.
+
+.global _start
+
+.rodata
+tag_str: .ascii "C_ABI_INTEROP_OK\n"
+
+.text
+compute_hash:
+    enter #0, #2
+    mov.s r16, r0 ; ptr
+    mov.s r17, r1 ; len
+    movi r2, #0x15
+    mov.s r3, zr
+.ch_loop:
+    cmp.w64 r3, r17
+    b.hs .ch_done
+    ldbit.ux.w8 r4, [r16, r3, <<#3]
+    shli.w64 r5, r2, #5
+    add.w64.wrap r2, r5, r2
+    eor.w64.wrap r2, r2, r4
+    addi.w64 r3, r3, #1
+    b .ch_loop
+.ch_done:
+    andi.w64 r0, r2, #127
+    leave #0, #2
+    ret
+
+_start:
+    adr r16, tag_str
+    mov.s r0, r16
+    movi r1, #16
+    call compute_hash
+    mov.s r17, r0
+
+    ; Copy 17 bytes via bitslice.copy into capability-sliced heap region and print
+    movi r0, #256
+    heap.alloc r18, r0
+    movi r1, #136 ; 17 * 8 bits
+    bitslice.copy r18, r16, r1
+    cap.slice r19, r18, r1
+    movi r0, #1
+    mov.s r1, r19
+    movi r2, #17
+    hostcall #1
+    heap.free r18
+
+    ; Return deterministic hash mod 128
+    mov.s r0, r17
+    halt
