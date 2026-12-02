@@ -1,0 +1,25 @@
+digraph DifferentialVerification {
+    rankdir=TB;
+    node [shape=box, fontname="Helvetica", fontsize=11, style="rounded,filled", fillcolor="#EDF2F7", color="#2B6CB0"];
+    edge [fontname="Helvetica", fontsize=10, color="#2D3748"];
+
+    Seed [label="SplitMix64 PRNG Oracle\n100,000 Insns + 10,000 Programs", fillcolor="#BEE3F8"];
+    Fuzz [label="Structure & Grammar Fuzzer\n10,000 Iterations (Insns / SLTX / ELF64 / Asm)", fillcolor="#E9D8FD"];
+
+    Encode [label="silt-isa Codec\nEncode / Decode / Boundary Scan"];
+    RefVM [label="ReferenceVm\nExplicit Step Spec + Full Trace", fillcolor="#C6F6D5"];
+    OptVM [label="OptimizedVm\nDirect Predecoded Threaded Loop", fillcolor="#C6F6D5"];
+    NativeA64 [label="silt-a64 + C17 Runtime\nARM64 Hardware (128+ Programs)", fillcolor="#FEEBC8"];
+
+    OracleCmp [label="Equivalence Checker\nStopReason + Traps + Flags + Regs + Stdout + MemWrites", shape=diamond, fillcolor="#FEFCBF"];
+    Pass [label="0 Mismatches & 0 Panics Verified", shape=box, fillcolor="#9AE6B4"];
+
+    Seed -> Encode -> RefVM;
+    Encode -> OptVM;
+    Encode -> NativeA64;
+    Fuzz -> Encode;
+    RefVM -> OracleCmp;
+    OptVM -> OracleCmp;
+    NativeA64 -> OracleCmp;
+    OracleCmp -> Pass;
+}

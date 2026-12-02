@@ -1,0 +1,34 @@
+digraph StdlibArchitecture {
+    rankdir=BT;
+    node [shape=box, fontname="Helvetica", fontsize=11, style="rounded,filled", fillcolor="#E6FFFA", color="#234E52"];
+    edge [fontname="Helvetica", fontsize=10, color="#285E61"];
+
+    alloc [label="alloc.silt\nBump / Slab Allocator + Capability Views"];
+    io [label="io.silt\nSandboxed Hostcalls (read / write / arg / exit)"];
+    intops [label="intops.silt\npopcnt, clz, ctz, bswap, ZigZag, varints"];
+
+    bitbuf [label="bitbuf.silt\nBit-Offset Cursor (uN / sN / write_bits)"];
+    bytebuf [label="bytebuf.silt\nDynamic Capability Byte Builder"];
+
+    utf8 [label="utf8.silt\nUTF-8 Codepoint Decode & Validation"];
+    parse [label="parse.silt\nDecimal / Hex / Token Scanners"];
+    map [label="map.silt\nFNV-1a Open-Addressed Hash Map"];
+
+    tests [label="test_stdlib.silt\n20 End-to-End Assertions\n(Ref == Opt == A64 == Stage3)", fillcolor="#FEFCBF"];
+
+    bitbuf -> alloc;
+    bytebuf -> alloc;
+    utf8 -> bytebuf;
+    parse -> intops;
+    parse -> bytebuf;
+    map -> alloc;
+    map -> intops;
+    tests -> alloc;
+    tests -> io;
+    tests -> intops;
+    tests -> bitbuf;
+    tests -> bytebuf;
+    tests -> utf8;
+    tests -> parse;
+    tests -> map;
+}
