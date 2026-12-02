@@ -1,0 +1,357 @@
+; Self-hosting runtime IO, byte buffers, and string helpers in Silt-1.
+; Capability slot convention: stcap/ldcap offsets are multiples of 64 bits.
+
+.global sh_buf_new
+.global sh_buf_push_u8
+.global sh_buf_push_u16
+.global sh_buf_push_u32
+.global sh_buf_push_u64
+.global sh_buf_push_bytes
+.global sh_buf_data
+.global sh_buf_len
+.global sh_buf_set_u32
+.global sh_buf_set_u16
+.global sh_streq
+.global sh_streq_lit
+.global sh_strlen
+.global sh_memcpy_bytes
+.global sh_read_file
+.global sh_write_file
+.global sh_print_cstr
+.global sh_print_u64
+.global sh_die
+
+; ByteBuf layout (256 bits = 32 bytes):
+;   +0   bits: data_cap (BitCap via stcap/ldcap)
+;   +64  bits: len (u64)
+;   +128 bits: cap_bytes (u64)
+
+.text
+
+; sh_buf_new(r0 = init_cap_bytes) -> r0 = ByteBuf cap
+sh_buf_new:
+    enter #0, #2
+    mov.s r16, r0
+    cmpi.w64 r16, #64
+    b.hs .bn_ok
+    movi r16, #64
+.bn_ok:
+    movi r0, #256
+    heap.alloc r17, r0
+    shli.w64 r0, r16, #3
+    heap.alloc r1, r0
+    stcap r1, [r17, #0]
+    mov.s r0, zr
+    stbit.w64 r0, [r17, #64]
+    stbit.l.w64 r16, [r17, #128]
+    mov.s r0, r17
+    leave #0, #2
+    ret
+
+; sh_buf_ensure(r0 = buf_cap, r1 = extra_bytes)
+sh_buf_ensure:
+    enter #0, #4
+    mov.s r16, r0
+    ldbit.u.w64 r17, [r16, #64]
+    ldbit.l.w64 r18, [r16, #128]
+    add.w64.wrap r19, r17, r1
+    cmp.w64 r19, r18
+    b.ls .be_done
+    ; Grow capacity: new_cap = max(cap * 2, len + extra + 64)
+    shli.w64 r18, r18, #1
+    addi.w64 r19, r19, #64
+    cmp.w64 r18, r19
+    b.hs .be_got
+    mov.s r18, r19
+.be_got:
+    shli.w64 r0, r18, #3
+    heap.alloc r2, r0
+    ldcap r1, [r16, #0]
+    shli.w64 r3, r17, #3
+    bitslice.copy r2, r1, r3
+    heap.free r1
+    stcap r2, [r16, #0]
+    stbit.l.w64 r18, [r16, #128]
+.be_done:
+    leave #0, #4
+    ret
+
+; sh_buf_push_u8(r0 = buf_cap, r1 = byte_val)
+sh_buf_push_u8:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r1, #1
+    call sh_buf_ensure
+    ldbit.u.w64 r2, [r16, #64]
+    ldcap r3, [r16, #0]
+    stbit.x.w8 r17, [r3, r2, <<#3]
+    addi.w64 r2, r2, #1
+    stbit.w64 r2, [r16, #64]
+    leave #0, #2
+    ret
+
+; sh_buf_push_u16(r0 = buf_cap, r1 = val16)
+sh_buf_push_u16:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r1, #2
+    call sh_buf_ensure
+    ldbit.u.w64 r2, [r16, #64]
+    ldcap r3, [r16, #0]
+    stbit.x.w16 r17, [r3, r2, <<#3]
+    addi.w64 r2, r2, #2
+    stbit.w64 r2, [r16, #64]
+    leave #0, #2
+    ret
+
+; sh_buf_push_u32(r0 = buf_cap, r1 = val32)
+sh_buf_push_u32:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r1, #4
+    call sh_buf_ensure
+    ldbit.u.w64 r2, [r16, #64]
+    ldcap r3, [r16, #0]
+    stbit.x.w32 r17, [r3, r2, <<#3]
+    addi.w64 r2, r2, #4
+    stbit.w64 r2, [r16, #64]
+    leave #0, #2
+    ret
+
+; sh_buf_push_u64(r0 = buf_cap, r1 = val64)
+sh_buf_push_u64:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    movi r1, #8
+    call sh_buf_ensure
+    ldbit.u.w64 r2, [r16, #64]
+    ldcap r3, [r16, #0]
+    stbit.x.w64 r17, [r3, r2, <<#3]
+    addi.w64 r2, r2, #8
+    stbit.w64 r2, [r16, #64]
+    leave #0, #2
+    ret
+
+; sh_buf_push_bytes(r0 = buf_cap, r1 = src_cap, r2 = nbytes)
+sh_buf_push_bytes:
+    enter #0, #4
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    cbz r18, .bpb_done
+    mov.s r1, r18
+    call sh_buf_ensure
+    ldbit.u.w64 r19, [r16, #64]
+    ldcap r3, [r16, #0]
+    shli.w64 r4, r19, #3
+    cap.off r3, r3, r4
+    shli.w64 r5, r18, #3
+    bitslice.copy r3, r17, r5
+    add.w64.wrap r19, r19, r18
+    stbit.w64 r19, [r16, #64]
+.bpb_done:
+    leave #0, #4
+    ret
+
+; sh_buf_data(r0 = buf_cap) -> r0 = data_cap
+sh_buf_data:
+    ldcap r0, [r0, #0]
+    ret
+
+; sh_buf_len(r0 = buf_cap) -> r0 = len_bytes
+sh_buf_len:
+    ldbit.u.w64 r0, [r0, #64]
+    ret
+
+; sh_buf_set_u32(r0 = buf_cap, r1 = byte_off, r2 = val32)
+sh_buf_set_u32:
+    ldcap r3, [r0, #0]
+    stbit.x.w32 r2, [r3, r1, <<#3]
+    ret
+
+; sh_buf_set_u16(r0 = buf_cap, r1 = byte_off, r2 = val16)
+sh_buf_set_u16:
+    ldcap r3, [r0, #0]
+    stbit.x.w16 r2, [r3, r1, <<#3]
+    ret
+
+; sh_memcpy_bytes(r0 = dst_cap, r1 = src_cap, r2 = nbytes)
+sh_memcpy_bytes:
+    cbz r2, .mc_done
+    shli.w64 r2, r2, #3
+    bitslice.copy r0, r1, r2
+.mc_done:
+    ret
+
+; sh_streq(r0 = cap_a, r1 = len_a, r2 = cap_b, r3 = len_b) -> r0 = 1 if equal else 0
+sh_streq:
+    cmp.w64 r1, r3
+    b.ne .eq_no
+    mov.s r4, zr
+.eq_loop:
+    cmp.w64 r4, r1
+    b.hs .eq_yes
+    ldbit.ux.w8 r5, [r0, r4, <<#3]
+    ldbit.ux.w8 r6, [r2, r4, <<#3]
+    cmp.w32 r5, r6
+    b.ne .eq_no
+    addi.w64 r4, r4, #1
+    b .eq_loop
+.eq_yes:
+    movi r0, #1
+    ret
+.eq_no:
+    mov.s r0, zr
+    ret
+
+; sh_strlen(r0 = cstr_cap) -> r0 = len
+sh_strlen:
+    mov.s r1, zr
+.sl_loop:
+    ldbit.ux.w8 r2, [r0, r1, <<#3]
+    cbz r2, .sl_done
+    addi.w64 r1, r1, #1
+    b .sl_loop
+.sl_done:
+    mov.s r0, r1
+    ret
+
+; sh_streq_lit(r0 = cap_a, r1 = len_a, r2 = cstr_cap) -> r0 = 1 if equal else 0
+sh_streq_lit:
+    enter #0, #3
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r0, r18
+    call sh_strlen
+    mov.s r3, r0
+    mov.s r0, r16
+    mov.s r1, r17
+    mov.s r2, r18
+    call sh_streq
+    leave #0, #3
+    ret
+
+; sh_print_cstr(r0 = cstr_cap)
+sh_print_cstr:
+    enter #0, #1
+    mov.s r16, r0
+    call sh_strlen
+    mov.s r2, r0
+    mov.s r1, r16
+    movi r0, #1
+    hostcall #1
+    leave #0, #1
+    ret
+
+; sh_print_u64(r0 = val)
+sh_print_u64:
+    enter #0, #2
+    mov.s r16, r0
+    movi r0, #256
+    stack.alloc r17, r0
+    movi r1, #31
+    movi r2, #10
+    cbnz r16, .pu_loop
+    movi r3, #'0'
+    stbit.x.w8 r3, [r17, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pu_emit
+.pu_loop:
+    cbz r16, .pu_emit
+    urem.w64.wrap r3, r16, r2
+    udiv.w64.wrap r16, r16, r2
+    addi.w32 r3, r3, #'0'
+    stbit.x.w8 r3, [r17, r1, <<#3]
+    subi.w64 r1, r1, #1
+    b .pu_loop
+.pu_emit:
+    addi.w64 r1, r1, #1
+    shli.w64 r4, r1, #3
+    cap.off r3, r17, r4
+    movi r5, #32
+    sub.w64.wrap r2, r5, r1
+    mov.s r1, r3
+    movi r0, #1
+    hostcall #1
+    leave #0, #2
+    ret
+
+; sh_read_file(r0 = path_cap, r1 = path_len) -> r0 = ByteBuf cap
+sh_read_file:
+    enter #0, #5
+    mov.s r16, r0 ; path_cap
+    mov.s r17, r1 ; path_len
+    mov.s r2, zr
+    hostcall #3
+    mov.s r18, r0 ; fd
+    movi r0, #4096
+    call sh_buf_new
+    mov.s r19, r0 ; buf
+    movi r0, #32768 ; 4096 bytes = 32768 bits
+    stack.alloc r20, r0
+.rf_loop:
+    mov.s r0, r18
+    mov.s r1, r20
+    movi r2, #4096
+    hostcall #2 ; read
+    cbz r0, .rf_done
+    mov.s r2, r0
+    mov.s r0, r19
+    mov.s r1, r20
+    call sh_buf_push_bytes
+    b .rf_loop
+.rf_done:
+    mov.s r0, r18
+    hostcall #4 ; close
+    mov.s r0, r19
+    leave #0, #5
+    ret
+
+; sh_write_file(r0 = path_cap, r1 = path_len, r2 = data_cap, r3 = data_len)
+sh_write_file:
+    enter #0, #5
+    mov.s r16, r2 ; data_cap
+    mov.s r17, r3 ; data_len
+    movi r2, #7   ; write | create | trunc (1|2|4)
+    hostcall #3
+    mov.s r18, r0 ; fd
+    mov.s r19, zr ; written offset
+.wf_loop:
+    cmp.w64 r19, r17
+    b.hs .wf_done
+    sub.w64.wrap r2, r17, r19
+    movi r3, #16384
+    cmp.w64 r2, r3
+    b.ls .wf_chunk
+    mov.s r2, r3
+.wf_chunk:
+    shli.w64 r4, r19, #3
+    cap.off r1, r16, r4
+    mov.s r0, r18
+    hostcall #1
+    add.w64.wrap r19, r19, r0
+    b .wf_loop
+.wf_done:
+    mov.s r0, r18
+    hostcall #4
+    leave #0, #5
+    ret
+
+; sh_die(r0 = msg_cstr)
+sh_die:
+    enter #0, #1
+    mov.s r16, r0
+    call sh_strlen
+    mov.s r2, r0
+    mov.s r1, r16
+    movi r0, #2
+    hostcall #1
+    movi r0, #1
+    hostcall #0
+    leave #0, #1
+    ret
