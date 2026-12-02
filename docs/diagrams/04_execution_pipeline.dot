@@ -1,0 +1,16 @@
+digraph ExecutionPipeline {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.42, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt Dual-VM Execution Equivalence Architecture"];
+  node [shape=box, style="rounded,filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Helvetica"];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  sltx [label=".sltx Executable"];
+  refvm [label="ReferenceVm\n(Per-Step Decode + Trace)"];
+  optvm [label="OptimizedVm\n(Pre-Decoded Slot Array)"];
+  mem [label="BitMemory + HostState\n(Identical Fuel & Traps)"];
+  diff [label="Differential State Comparator\n(Stop, Steps, Regs, Flags, IO)"];
+
+  sltx -> refvm -> mem;
+  sltx -> optvm -> mem;
+  refvm -> diff;
+  optvm -> diff;
+}
