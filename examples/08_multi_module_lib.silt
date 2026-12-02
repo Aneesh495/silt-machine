@@ -1,0 +1,36 @@
+; Example 08a: Multi-Module Linked Library (exercises .global, .bits, macro \@ hygiene)
+
+.global mm_ring_sum
+.global mm_secret_seed
+
+.data
+.align 8
+mm_secret_seed:
+    .bits 9, 311
+    .bits 7, 45
+    .alignbits 8
+
+.text
+
+.macro MIX_STEP acc, val
+    mul.w32.wrap r9, \val, \val
+    add.w64.wrap \acc, \acc, r9
+    cbnz \acc, .mx_ok\@
+    addi.w64 \acc, \acc, #1
+.mx_ok\@:
+.endm
+
+; mm_ring_sum(r0 = start, r1 = count) -> r0 = checksum
+mm_ring_sum:
+    mov.s r2, zr
+    mov.s r3, zr
+.mrs_l:
+    cmp.w64 r3, r1
+    b.hs .mrs_done
+    add.w64.wrap r4, r0, r3
+    MIX_STEP r2, r4
+    addi.w64 r3, r3, #1
+    b .mrs_l
+.mrs_done:
+    mov.s r0, r2
+    ret

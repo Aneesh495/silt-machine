@@ -1,0 +1,111 @@
+; Example 07 (G11 Universal Expressiveness #2): Universal 3-Register Minsky Counter Machine Simulator
+; Simulates arbitrary counter machine programs (INC reg, next; DECJZ reg, dec_next, zero_next; HALT)
+; and executes a universal multiplication program R2 = R0 * R1 using R0=11, R1=17 -> R2=187.
+
+.global _start
+
+.data
+.align 8
+; Each instruction is 4 x u16 = 64 bits: (op: 0=HALT,1=INC,2=DECJZ), (reg 0..3), (next1), (next2)
+; Program: compute R2 = R0 * R1 using scratch R3:
+;   0: DECJZ R0, 1, 7   (outer loop: decrement R0, else halt)
+;   1: DECJZ R1, 2, 4   (inner copy loop)
+;   2: INC   R2, 3      (add 1 to result R2)
+;   3: INC   R3, 1      (preserve R1 in R3)
+;   4: DECJZ R3, 5, 0   (restore R1 from R3)
+;   5: INC   R1, 4
+;   6: HALT
+;   7: HALT
+minsky_prog:
+    .u16 2, 0, 1, 7
+    .u16 2, 1, 2, 4
+    .u16 1, 2, 3, 0
+    .u16 1, 3, 1, 0
+    .u16 2, 3, 5, 0
+    .u16 1, 1, 4, 0
+    .u16 0, 0, 0, 0
+    .u16 0, 0, 0, 0
+
+.rodata
+msg_ok: .asciz "MINSKY_UNIVERSAL_OK\n"
+
+.text
+
+; run_minsky(r0 = prog_cap, r1 = regs_cap [4*u64], r2 = step_limit) -> r0 = steps executed
+run_minsky:
+    enter #0, #5
+    mov.s r16, r0
+    mov.s r17, r1
+    mov.s r18, r2
+    mov.s r19, zr ; pc = 0
+    mov.s r20, zr ; steps = 0
+.rm_loop:
+    cmp.w64 r20, r18
+    b.hs .rm_done
+    shli.w64 r3, r19, #6 ; insn bit offset = pc * 64
+    cap.off r4, r16, r3
+    ldbit.u.w16 r5, [r4, #0]  ; op
+    ldbit.u.w16 r6, [r4, #16] ; reg
+    ldbit.u.w16 r7, [r4, #32] ; next1
+    ldbit.u.w16 r8, [r4, #48] ; next2
+    cbz r5, .rm_done
+    addi.w64 r20, r20, #1
+    cmpi.w32 r5, #1
+    b.eq .rm_inc
+    ; DECJZ
+    shli.w64 r9, r6, #6
+    ldbit.ux.w64 r10, [r17, r9, <<#0]
+    cbz r10, .rm_is_zero
+    subi.w64 r10, r10, #1
+    stbit.x.w64 r10, [r17, r9, <<#0]
+    mov.s r19, r7
+    b .rm_loop
+.rm_is_zero:
+    mov.s r19, r8
+    b .rm_loop
+.rm_inc:
+    shli.w64 r9, r6, #6
+    ldbit.ux.w64 r10, [r17, r9, <<#0]
+    addi.w64 r10, r10, #1
+    stbit.x.w64 r10, [r17, r9, <<#0]
+    mov.s r19, r7
+    b .rm_loop
+.rm_done:
+    mov.s r0, r20
+    leave #0, #5
+    ret
+
+_start:
+    movi r0, #256
+    stack.alloc r16, r0
+    movi r1, #11
+    stbit.w64 r1, [r16, #0]
+    movi r1, #17
+    stbit.w64 r1, [r16, #64]
+    mov.s r1, zr
+    stbit.l.w64 r1, [r16, #128]
+    stbit.l.w64 r1, [r16, #192]
+
+    adr r0, minsky_prog
+    mov.s r1, r16
+    movi32 r2, #10000
+    call run_minsky
+
+    ldbit.l.w64 r3, [r16, #128] ; R2 == 11 * 17 == 187
+    movi r4, #187
+    cmp.w64 r3, r4
+    b.ne .fail
+    ldbit.u.w64 r5, [r16, #64]  ; R1 preserved == 17
+    cmpi.w64 r5, #17
+    b.ne .fail
+
+    adr r1, msg_ok
+    movi r2, #20
+    movi r0, #1
+    hostcall #1
+    mov.s r0, zr
+    halt
+
+.fail:
+    movi r0, #1
+    halt
