@@ -1,0 +1,16 @@
+digraph DebuggerSync {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.40, fontname="Helvetica", labelloc=t, fontsize=15, label="Silt Interactive Debugger, Watchpoint, and Replay Loop"];
+  node [shape=box, style="rounded,filled", color="#244366", fillcolor="#edf4fb", fontcolor="#172a40", fontname="Helvetica"];
+  edge [color="#4a6a8b", arrowsize=0.75];
+
+  cmd [label="REPL / Batch Command\n(step | continue | break | watch | bits | bt)"];
+  vm [label="ReferenceVm Single Step\n(PC Boundary + Fuel + Decode)"];
+  hook [label="Break / Watchpoint Check\n(PC match or BitWriteEvent overlap)"];
+  view [label="Synchronized Views\n(SourceMap + Disasm + Regs + Region Bits)"];
+  trace [label="Bounded JSONL Trace + Deterministic Replay\n(Re-execute from Step 0 to Step K)"];
+
+  cmd -> vm -> hook;
+  hook -> view [label="paused"];
+  hook -> vm [label="continue"];
+  view -> trace;
+}
