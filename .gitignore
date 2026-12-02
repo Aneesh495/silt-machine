@@ -1,0 +1,23 @@
+# Build outputs and caches
+/target/
+*.o
+*.a
+*.so
+*.dylib
+*.slto
+*.sltx
+*.elf
+*.bin
+*.out
+*.dSYM/
+
+# Evidence, fuzzing artifacts, and local scratch
+/evidence/
+/fuzz_artifacts/
+/release/
+/.agent-local/
+*.profraw
+*.profdata
+__pycache__/
+*.pyc
+.DS_Store
