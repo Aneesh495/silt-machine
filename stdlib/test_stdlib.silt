@@ -1,0 +1,359 @@
+; Comprehensive unit test harness exercising all 8 Silt stdlib modules.
+; Exits with 0 and prints "STDLIB_ALL_OK\n" on pass, or non-zero code on assertion failure.
+
+.global _start
+
+.extern std_bb_new
+.extern std_bb_free
+.extern std_bb_write_bits
+.extern std_bb_read_bits_u
+.extern std_bb_read_bits_s
+.extern std_bb_align_up
+.extern std_bb_seek
+.extern std_bb_write_uvarint
+.extern std_bb_read_uvarint
+
+.extern std_buf_new
+.extern std_buf_free
+.extern std_buf_len
+.extern std_buf_data
+.extern std_buf_push_u8
+.extern std_buf_push_u32
+.extern std_buf_push_bytes
+
+.extern std_int_gcd
+.extern std_int_isqrt
+.extern std_int_modpow
+.extern std_int_clamp_u64
+.extern std_int_fnv1a64
+.extern std_int_crc32
+
+.extern std_utf8_decode_next
+.extern std_utf8_encode
+.extern std_utf8_char_count
+.extern std_utf8_validate
+
+.extern std_mem_find_byte
+.extern std_starts_with
+.extern std_trim_span
+.extern std_parse_i64
+.extern std_parse_hex_u64
+.extern std_fmt_i64
+
+.extern std_map_new
+.extern std_map_free
+.extern std_map_len
+.extern std_map_put
+.extern std_map_get
+
+.extern std_arena_new
+.extern std_arena_free
+.extern std_arena_alloc_bits
+.extern std_arena_used_bits
+
+.extern std_io_write_cstr
+.extern std_io_write_u64
+
+.rodata
+s_crc_vec:   .ascii "123456789"
+s_utf8_ok:   .u8 0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x9A, 0x80
+s_utf8_bad:  .u8 0xED, 0xA0, 0x80
+s_num_dec:   .ascii "  -98765  "
+s_num_hex:   .ascii "0xCAFEbabe"
+s_k1:        .ascii "alpha"
+s_k2:        .ascii "beta"
+s_k3:        .ascii "gamma"
+s_pass:      .asciz "STDLIB_ALL_OK\n"
+s_fail:      .asciz "STDLIB_FAIL:"
+
+.text
+
+fail_code:
+    enter #0, #1
+    mov.s r16, r0
+    movi r0, #2
+    adr r1, s_fail
+    call std_io_write_cstr
+    movi r0, #2
+    mov.s r1, r16
+    call std_io_write_u64
+    mov.s r0, r16
+    halt
+
+_start:
+    ; 1. bitbuf: write 5-bit unsigned (23), 7-bit signed (-19), align(8), uvarint(123456)
+    movi r0, #64
+    call std_bb_new
+    mov.s r16, r0
+    movi r1, #23
+    movi r2, #5
+    call std_bb_write_bits
+    mov.s r0, r16
+    movi r1, #-19
+    movi r2, #7
+    call std_bb_write_bits
+    mov.s r0, r16
+    movi r1, #8
+    call std_bb_align_up
+    mov.s r0, r16
+    movi32 r1, #123456
+    call std_bb_write_uvarint
+
+    mov.s r0, r16
+    mov.s r1, zr
+    call std_bb_seek
+    mov.s r0, r16
+    movi r1, #5
+    call std_bb_read_bits_u
+    cmpi.w64 r0, #23
+    b.eq .ok1
+    movi r0, #1
+    b fail_code
+.ok1:
+    mov.s r0, r16
+    movi r1, #7
+    call std_bb_read_bits_s
+    cmpi.w64 r0, #-19
+    b.eq .ok2
+    movi r0, #2
+    b fail_code
+.ok2:
+    ; Skip 4 alignment bits to byte boundary 16
+    mov.s r0, r16
+    movi r1, #16
+    call std_bb_seek
+    mov.s r0, r16
+    call std_bb_read_uvarint
+    movi32 r1, #123456
+    cmp.w64 r0, r1
+    b.eq .ok3
+    movi r0, #3
+    b fail_code
+.ok3:
+    mov.s r0, r16
+    call std_bb_free
+
+    ; 2. bytebuf: grow past 64 bytes
+    movi r0, #16
+    call std_buf_new
+    mov.s r16, r0
+    mov.s r17, zr
+.b_fill:
+    cmpi.w64 r17, #20
+    b.hs .b_chk
+    mov.s r0, r16
+    mov.s r1, r17
+    call std_buf_push_u32
+    addi.w64 r17, r17, #1
+    b .b_fill
+.b_chk:
+    mov.s r0, r16
+    call std_buf_len
+    cmpi.w64 r0, #80
+    b.eq .ok4
+    movi r0, #4
+    b fail_code
+.ok4:
+    mov.s r0, r16
+    call std_buf_data
+    ldbit.l.w32 r1, [r0, #608] ; elem 19 = bit 19*32 = 608
+    cmpi.w32 r1, #19
+    b.eq .ok5
+    movi r0, #5
+    b fail_code
+.ok5:
+    mov.s r0, r16
+    call std_buf_free
+
+    ; 3. intops: gcd(462, 1071)=21, isqrt(100000000)=10000, modpow(2,10,1000)=24, crc32("123456789")=0xCBF43926
+    movi r0, #462
+    movi r1, #1071
+    call std_int_gcd
+    cmpi.w64 r0, #21
+    b.eq .ok6
+    movi r0, #6
+    b fail_code
+.ok6:
+    movi32 r0, #100000000
+    call std_int_isqrt
+    movi r1, #10000
+    cmp.w64 r0, r1
+    b.eq .ok7
+    movi r0, #7
+    b fail_code
+.ok7:
+    movi r0, #2
+    movi r1, #10
+    movi r2, #1000
+    call std_int_modpow
+    cmpi.w64 r0, #24
+    b.eq .ok8
+    movi r0, #8
+    b fail_code
+.ok8:
+    adr r0, s_crc_vec
+    movi r1, #9
+    call std_int_crc32
+    movi32 r1, #0xCBF43926
+    cmp.w32 r0, r1
+    b.eq .ok9
+    movi r0, #9
+    b fail_code
+.ok9:
+
+    ; 4. utf8: count=4 ("A" + U+00E9 + U+20AC + U+1F680), reject surrogate U+D800
+    adr r0, s_utf8_ok
+    movi r1, #10
+    call std_utf8_char_count
+    cmpi.w64 r0, #4
+    b.eq .ok10
+    movi r0, #10
+    b fail_code
+.ok10:
+    adr r0, s_utf8_bad
+    movi r1, #3
+    call std_utf8_validate
+    cbz r0, .ok11
+    movi r0, #11
+    b fail_code
+.ok11:
+    movi r0, #64
+    stack.alloc r16, r0
+    movi32 r0, #0x1F680
+    mov.s r1, r16
+    call std_utf8_encode
+    cmpi.w64 r0, #4
+    b.eq .ok12
+    movi r0, #12
+    b fail_code
+.ok12:
+    mov.s r0, r16
+    movi r1, #4
+    mov.s r2, zr
+    call std_utf8_decode_next
+    movi32 r2, #0x1F680
+    cmp.w32 r0, r2
+    b.eq .ok13
+    movi r0, #13
+    b fail_code
+.ok13:
+
+    ; 5. parse: trim_span + parse_i64 + parse_hex_u64 + fmt_i64
+    adr r0, s_num_dec
+    movi r1, #10
+    call std_trim_span
+    call std_parse_i64
+    cbz r0, .f14
+    movi32 r2, #-98765
+    sext.w32 r2, r2
+    cmp.w64 r1, r2
+    b.eq .ok14
+.f14:
+    movi r0, #14
+    b fail_code
+.ok14:
+    adr r0, s_num_hex
+    movi r1, #10
+    call std_parse_hex_u64
+    cbz r0, .f15
+    movi32 r2, #0xCAFEBABE
+    cmp.w32 r1, r2
+    b.eq .ok15
+.f15:
+    movi r0, #15
+    b fail_code
+.ok15:
+    movi r0, #256
+    stack.alloc r16, r0
+    movi r0, #-420
+    mov.s r1, r16
+    call std_fmt_i64
+    cmpi.w64 r0, #4
+    b.eq .ok16
+    movi r0, #16
+    b fail_code
+.ok16:
+
+    ; 6. map: insert, update, rehash, lookup
+    movi r0, #4
+    call std_map_new
+    mov.s r16, r0
+    mov.s r0, r16
+    adr r1, s_k1
+    movi r2, #5
+    movi r3, #111
+    call std_map_put
+    mov.s r0, r16
+    adr r1, s_k2
+    movi r2, #4
+    movi r3, #222
+    call std_map_put
+    mov.s r0, r16
+    adr r1, s_k3
+    movi r2, #5
+    movi r3, #333
+    call std_map_put
+    mov.s r0, r16
+    adr r1, s_k2
+    movi r2, #4
+    movi r3, #777
+    call std_map_put
+    mov.s r0, r16
+    call std_map_len
+    cmpi.w64 r0, #3
+    b.eq .ok17
+    movi r0, #17
+    b fail_code
+.ok17:
+    mov.s r0, r16
+    adr r1, s_k2
+    movi r2, #4
+    call std_map_get
+    cbz r0, .f18
+    movi r2, #777
+    cmp.w64 r1, r2
+    b.eq .ok18
+.f18:
+    movi r0, #18
+    b fail_code
+.ok18:
+    mov.s r0, r16
+    call std_map_free
+
+    ; 7. alloc (arena): sub-allocate aligned bit slices via cap.slice
+    movi r0, #256
+    call std_arena_new
+    mov.s r16, r0
+    movi r1, #13
+    movi r2, #8
+    call std_arena_alloc_bits
+    mov.s r17, r0
+    movi r1, #0x1ABC
+    stbit.w13 r1, [r17, #0]
+    mov.s r0, r16
+    movi r1, #17
+    movi r2, #8
+    call std_arena_alloc_bits
+    mov.s r18, r0
+    ldbit.u.w13 r3, [r17, #0]
+    movi r1, #0x1ABC
+    cmp.w32 r3, r1
+    b.eq .ok19
+    movi r0, #19
+    b fail_code
+.ok19:
+    mov.s r0, r16
+    call std_arena_used_bits
+    cmpi.w64 r0, #33
+    b.eq .ok20
+    movi r0, #20
+    b fail_code
+.ok20:
+    mov.s r0, r16
+    call std_arena_free
+
+    movi r0, #1
+    adr r1, s_pass
+    call std_io_write_cstr
+    mov.s r0, zr
+    halt
