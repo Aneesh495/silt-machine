@@ -1,0 +1,274 @@
+; Standard library: ASCII text scanning, integer parsing/formatting, and byte comparisons.
+
+.global std_mem_eq
+.global std_mem_find_byte
+.global std_starts_with
+.global std_trim_span
+.global std_parse_u64
+.global std_parse_i64
+.global std_parse_hex_u64
+.global std_fmt_u64
+.global std_fmt_i64
+
+.text
+
+; std_mem_eq(r0 = a_cap, r1 = b_cap, r2 = len) -> r0 = 1 if equal else 0
+std_mem_eq:
+    mov.s r3, zr
+.me_loop:
+    cmp.w64 r3, r2
+    b.hs .me_yes
+    ldbit.ux.w8 r4, [r0, r3, <<#3]
+    ldbit.ux.w8 r5, [r1, r3, <<#3]
+    cmp.w32 r4, r5
+    b.ne .me_no
+    addi.w64 r3, r3, #1
+    b .me_loop
+.me_yes:
+    movi r0, #1
+    ret
+.me_no:
+    mov.s r0, zr
+    ret
+
+; std_mem_find_byte(r0 = cap, r1 = len, r2 = needle_u8) -> r0 = index or -1
+std_mem_find_byte:
+    mov.s r3, zr
+.mfb_loop:
+    cmp.w64 r3, r1
+    b.hs .mfb_no
+    ldbit.ux.w8 r4, [r0, r3, <<#3]
+    cmp.w32 r4, r2
+    b.eq .mfb_hit
+    addi.w64 r3, r3, #1
+    b .mfb_loop
+.mfb_hit:
+    mov.s r0, r3
+    ret
+.mfb_no:
+    movi r0, #-1
+    ret
+
+; std_starts_with(r0 = cap, r1 = len, r2 = prefix_cap, r3 = prefix_len) -> r0 = 1/0
+std_starts_with:
+    cmp.w64 r1, r3
+    b.lo .ssw_no
+    mov.s r1, r2
+    mov.s r2, r3
+    b std_mem_eq
+.ssw_no:
+    mov.s r0, zr
+    ret
+
+; std_trim_span(r0 = cap, r1 = len) -> r0 = trimmed_cap, r1 = trimmed_len
+std_trim_span:
+    mov.s r2, zr
+.ts_l:
+    cmp.w64 r2, r1
+    b.hs .ts_r
+    ldbit.ux.w8 r3, [r0, r2, <<#3]
+    cmpi.w32 r3, #' '
+    b.eq .ts_la
+    cmpi.w32 r3, #'\t'
+    b.eq .ts_la
+    cmpi.w32 r3, #'\r'
+    b.eq .ts_la
+    cmpi.w32 r3, #'\n'
+    b.ne .ts_r
+.ts_la:
+    addi.w64 r2, r2, #1
+    b .ts_l
+.ts_r:
+    cmp.w64 r1, r2
+    b.ls .ts_done
+    subi.w64 r4, r1, #1
+    ldbit.ux.w8 r3, [r0, r4, <<#3]
+    cmpi.w32 r3, #' '
+    b.eq .ts_rs
+    cmpi.w32 r3, #'\t'
+    b.eq .ts_rs
+    cmpi.w32 r3, #'\r'
+    b.eq .ts_rs
+    cmpi.w32 r3, #'\n'
+    b.ne .ts_done
+.ts_rs:
+    mov.s r1, r4
+    b .ts_r
+.ts_done:
+    sub.w64.wrap r1, r1, r2
+    shli.w64 r3, r2, #3
+    cap.off r0, r0, r3
+    ret
+
+; std_parse_u64(r0 = cap, r1 = len) -> r0 = 1 if ok else 0, r1 = val
+std_parse_u64:
+    cbz r1, .pu_bad
+    mov.s r2, zr ; idx
+    mov.s r3, zr ; acc
+    movi r4, #10
+.pu_loop:
+    cmp.w64 r2, r1
+    b.hs .pu_ok
+    ldbit.ux.w8 r5, [r0, r2, <<#3]
+    cmpi.w32 r5, #'0'
+    b.lo .pu_bad
+    cmpi.w32 r5, #'9'
+    b.hi .pu_bad
+    subi.w32 r5, r5, #'0'
+    mul.w64.wrap r3, r3, r4
+    add.w64.wrap r3, r3, r5
+    addi.w64 r2, r2, #1
+    b .pu_loop
+.pu_ok:
+    movi r0, #1
+    mov.s r1, r3
+    ret
+.pu_bad:
+    mov.s r0, zr
+    mov.s r1, zr
+    ret
+
+; std_parse_i64(r0 = cap, r1 = len) -> r0 = 1 if ok else 0, r1 = i64 val
+std_parse_i64:
+    enter #0, #2
+    cbz r1, .pi_bad
+    ldbit.u.w8 r2, [r0, #0]
+    cmpi.w32 r2, #'-'
+    b.eq .pi_neg
+    cmpi.w32 r2, #'+'
+    b.eq .pi_plus
+    call std_parse_u64
+    leave #0, #2
+    ret
+.pi_plus:
+    movi r2, #8
+    cap.off r0, r0, r2
+    subi.w64 r1, r1, #1
+    call std_parse_u64
+    leave #0, #2
+    ret
+.pi_neg:
+    movi r2, #8
+    cap.off r0, r0, r2
+    subi.w64 r1, r1, #1
+    call std_parse_u64
+    cbz r0, .pi_bad
+    neg.wrap.w64 r1, r1
+    movi r0, #1
+    leave #0, #2
+    ret
+.pi_bad:
+    mov.s r0, zr
+    mov.s r1, zr
+    leave #0, #2
+    ret
+
+; std_parse_hex_u64(r0 = cap, r1 = len) -> r0 = 1/0, r1 = val
+std_parse_hex_u64:
+    cbz r1, .ph_bad
+    mov.s r2, zr
+    cmpi.w64 r1, #2
+    b.lo .ph_go
+    ldbit.u.w8 r3, [r0, #0]
+    cmpi.w32 r3, #'0'
+    b.ne .ph_go
+    ldbit.u.w8 r3, [r0, #8]
+    cmpi.w32 r3, #'x'
+    b.eq .ph_skip2
+    cmpi.w32 r3, #'X'
+    b.ne .ph_go
+.ph_skip2:
+    movi r2, #2
+    cmp.w64 r2, r1
+    b.hs .ph_bad
+.ph_go:
+    mov.s r3, zr
+.ph_loop:
+    cmp.w64 r2, r1
+    b.hs .ph_ok
+    ldbit.ux.w8 r4, [r0, r2, <<#3]
+    cmpi.w32 r4, #'0'
+    b.lo .ph_bad
+    cmpi.w32 r4, #'9'
+    b.hi .ph_upper
+    subi.w32 r4, r4, #'0'
+    b .ph_acc
+.ph_upper:
+    cmpi.w32 r4, #'A'
+    b.lo .ph_bad
+    cmpi.w32 r4, #'F'
+    b.hi .ph_lower
+    subi.w32 r4, r4, #55
+    b .ph_acc
+.ph_lower:
+    cmpi.w32 r4, #'a'
+    b.lo .ph_bad
+    cmpi.w32 r4, #'f'
+    b.hi .ph_bad
+    subi.w32 r4, r4, #87
+.ph_acc:
+    shli.w64 r3, r3, #4
+    orr.w64.wrap r3, r3, r4
+    addi.w64 r2, r2, #1
+    b .ph_loop
+.ph_ok:
+    movi r0, #1
+    mov.s r1, r3
+    ret
+.ph_bad:
+    mov.s r0, zr
+    mov.s r1, zr
+    ret
+
+; std_fmt_u64(r0 = val, r1 = dst_cap [>= 24 bytes]) -> r0 = len written (no NUL)
+std_fmt_u64:
+    movi r2, #192
+    stack.alloc r3, r2 ; scratch 24 bytes
+    mov.s r4, zr
+    movi r5, #10
+    cbnz r0, .fu_loop
+    movi r6, #'0'
+    stbit.w8 r6, [r1, #0]
+    movi r0, #1
+    ret
+.fu_loop:
+    cbz r0, .fu_rev
+    urem.w64.wrap r6, r0, r5
+    udiv.w64.wrap r0, r0, r5
+    addi.w32 r6, r6, #'0'
+    stbit.x.w8 r6, [r3, r4, <<#3]
+    addi.w64 r4, r4, #1
+    b .fu_loop
+.fu_rev:
+    mov.s r7, zr
+.fu_rev_l:
+    cmp.w64 r7, r4
+    b.hs .fu_done
+    sub.w64.wrap r8, r4, r7
+    subi.w64 r8, r8, #1
+    ldbit.ux.w8 r6, [r3, r8, <<#3]
+    stbit.x.w8 r6, [r1, r7, <<#3]
+    addi.w64 r7, r7, #1
+    b .fu_rev_l
+.fu_done:
+    mov.s r0, r4
+    ret
+
+; std_fmt_i64(r0 = signed val, r1 = dst_cap [>= 24 bytes]) -> r0 = len written
+std_fmt_i64:
+    enter #0, #2
+    cmpi.w64 r0, #0
+    b.ge .fi_pos
+    movi r2, #'-'
+    stbit.w8 r2, [r1, #0]
+    neg.wrap.w64 r0, r0
+    movi r3, #8
+    cap.off r1, r1, r3
+    call std_fmt_u64
+    addi.w64 r0, r0, #1
+    leave #0, #2
+    ret
+.fi_pos:
+    call std_fmt_u64
+    leave #0, #2
+    ret
