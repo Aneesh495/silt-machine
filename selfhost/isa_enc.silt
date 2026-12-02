@@ -1,0 +1,394 @@
+; Canonical Silt-1 bit encoder and relaxable instruction word builders in pure Silt.
+
+.global sh_enc_relax_word
+.global sh_enc_alu
+.global sh_enc_alui
+.global sh_enc_shifti
+.global sh_enc_bitop
+.global sh_enc_cmp
+.global sh_enc_csel
+.global sh_enc_movi16
+.global sh_enc_bitfield
+.global sh_enc_mem_imm
+.global sh_enc_mem_idx
+.global sh_enc_mem_long
+.global sh_enc_cbz
+.global sh_enc_enter_leave
+.global sh_enc_hostcall
+.global sh_enc_movi32
+.global sh_enc_movi48
+.global sh_enc_64_r3
+
+.extern sh_die
+
+.text
+
+; sh_pack_signed(r0 = val, r1 = bits) -> r0 = masked u64
+sh_pack_signed:
+    cmpi.w32 r1, #64
+    b.eq .ps_64
+    movi r2, #1
+    shl.w64.wrap r2, r2, r1
+    subi.w64 r2, r2, #1 ; mask = (1 << bits) - 1
+    and.w64.wrap r0, r0, r2
+    ret
+.ps_64:
+    ret
+
+; sh_enc_relax_word(r0 = kind [5..9], r1 = form [0=S,1=M,2=L], r2 = aux [cond or rd], r3 = delta_bytes) -> r0 = encoded word
+; kind: 5=Branch, 6=BranchCond, 7=Call, 8=Tail, 9=Adr
+sh_enc_relax_word:
+    enter #0, #2
+    cmpi.w32 r0, #9
+    b.eq .erw_adr
+    ; Branch / Cond / Call / Tail use parcel offset = delta / 2
+    sari.w64 r3, r3, #1
+    cmpi.w32 r0, #5
+    b.eq .erw_b
+    cmpi.w32 r0, #6
+    b.eq .erw_bcc
+    cmpi.w32 r0, #7
+    b.eq .erw_call
+    ; Tail (kind 8)
+    cmpi.w32 r1, #2
+    b.eq .erw_tail_l
+    movi r1, #24
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #8
+    movi r4, #0xd5 ; 1 | (0x35 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_tail_l:
+    movi r1, #32
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #16
+    movi r4, #0x0e ; 2 | (0x03 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+
+.erw_b:
+    cbz r1, .erw_b_s
+    cmpi.w32 r1, #1
+    b.eq .erw_b_m
+    movi r1, #32
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #16
+    movi r4, #2 ; 2 | (0 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_b_s:
+    movi r1, #10
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #6
+    movi r4, #0x34 ; 0xD << 2
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_b_m:
+    movi r1, #24
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #8
+    movi r4, #0xc1 ; 1 | (0x30 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+
+.erw_bcc:
+    mov.s r16, r2 ; cond
+    cbz r1, .erw_bcc_s
+    cmpi.w32 r1, #1
+    b.eq .erw_bcc_m
+    movi r1, #32
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #16
+    shli.w64 r16, r16, #8
+    orr.w64.wrap r0, r0, r16
+    movi r4, #0x06 ; 2 | (1 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_bcc_s:
+    movi r1, #6
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #10
+    shli.w64 r16, r16, #6
+    orr.w64.wrap r0, r0, r16
+    movi r4, #0x38 ; 0xE << 2
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_bcc_m:
+    movi r1, #20
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #12
+    shli.w64 r16, r16, #8
+    orr.w64.wrap r0, r0, r16
+    movi r4, #0xc5 ; 1 | (0x31 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+
+.erw_call:
+    cmpi.w32 r1, #2
+    b.eq .erw_call_l
+    movi r1, #24
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #8
+    movi r4, #0xc9 ; 1 | (0x32 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_call_l:
+    movi r1, #32
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #16
+    movi r4, #0x0a ; 2 | (0x02 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+
+.erw_adr:
+    mov.s r16, r2 ; rd
+    cmpi.w32 r1, #2
+    b.eq .erw_adr_l
+    movi r1, #19
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #13
+    shli.w64 r16, r16, #8
+    orr.w64.wrap r0, r0, r16
+    movi r4, #0xf1 ; 1 | (0x3c << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+.erw_adr_l:
+    movi r1, #32
+    mov.s r0, r3
+    call sh_pack_signed
+    shli.w64 r0, r0, #16
+    shli.w64 r16, r16, #8
+    orr.w64.wrap r0, r0, r16
+    movi r4, #0x16 ; 2 | (0x05 << 2)
+    orr.w64.wrap r0, r0, r4
+    leave #0, #2
+    ret
+
+; sh_enc_alu(r0=op6, r1=rd, r2=ra, r3=rb, r4=width, r5=var) -> r0=u32
+sh_enc_alu:
+    subi.w32 r4, r4, #1
+    shli.w32 r0, r0, #2
+    ori_1:
+    orri.w32 r0, r0, #1
+    shli.w32 r1, r1, #8
+    orr.w32.wrap r0, r0, r1
+    shli.w32 r2, r2, #13
+    orr.w32.wrap r0, r0, r2
+    shli.w32 r3, r3, #18
+    orr.w32.wrap r0, r0, r3
+    shli.w32 r4, r4, #23
+    orr.w32.wrap r0, r0, r4
+    shli.w32 r5, r5, #29
+    orr.w32.wrap r0, r0, r5
+    ret
+
+; sh_enc_alui(r0=op6, r1=rd, r2=ra, r3=width, r4=imm8) -> r0=u32
+sh_enc_alui:
+    subi.w32 r3, r3, #1
+    andi.w32 r4, r4, #0xff
+    shli.w32 r0, r0, #2
+    orri.w32 r0, r0, #1
+    shli.w32 r1, r1, #8
+    orr.w32.wrap r0, r0, r1
+    shli.w32 r2, r2, #13
+    orr.w32.wrap r0, r0, r2
+    shli.w32 r3, r3, #18
+    orr.w32.wrap r0, r0, r3
+    shli.w32 r4, r4, #24
+    orr.w32.wrap r0, r0, r4
+    ret
+
+; sh_enc_shifti(r0=kind [0=shl,1=shr,2=sar], r1=rd, r2=ra, r3=width, r4=shift) -> r0=u32
+sh_enc_shifti:
+    andi.w32 r4, r4, #63
+    movi r5, #0x16
+    cbz r0, .si_go
+    movi r5, #0x17
+    cmpi.w32 r0, #2
+    b.ne .si_go
+    orri.w32 r4, r4, #0x40
+.si_go:
+    mov.s r0, r5
+    b sh_enc_alui
+
+; sh_enc_bitop(r0=subop, r1=rd, r2=ra, r3=width) -> r0=u32
+sh_enc_bitop:
+    mov.s r4, r0
+    movi r0, #0x18
+    b sh_enc_alui
+
+; sh_enc_cmp(r0=subop, r1=ra, r2=rb, r3=width) -> r0=u32
+sh_enc_cmp:
+    subi.w32 r3, r3, #1
+    shli.w32 r0, r0, #8
+    orri.w32 r0, r0, #0x65 ; 1 | (0x19 << 2)
+    shli.w32 r1, r1, #13
+    orr.w32.wrap r0, r0, r1
+    shli.w32 r2, r2, #18
+    orr.w32.wrap r0, r0, r2
+    shli.w32 r3, r3, #23
+    orr.w32.wrap r0, r0, r3
+    ret
+
+; sh_enc_csel(r0=cond, r1=rd, r2=ra, r3=rb) -> r0=u32
+sh_enc_csel:
+    shli.w32 r1, r1, #8
+    orri.w32 r1, r1, #0x69 ; 1 | (0x1a << 2)
+    shli.w32 r2, r2, #13
+    orr.w32.wrap r1, r1, r2
+    shli.w32 r3, r3, #18
+    orr.w32.wrap r1, r1, r3
+    shli.w32 r0, r0, #23
+    orr.w32.wrap r0, r1, r0
+    ret
+
+; sh_enc_movi16(r0=rd, r1=hw, r2=keep, r3=imm16) -> r0=u32
+sh_enc_movi16:
+    shli.w32 r0, r0, #8
+    orri.w32 r0, r0, #0x6d ; 1 | (0x1b << 2)
+    shli.w32 r1, r1, #13
+    orr.w32.wrap r0, r0, r1
+    shli.w32 r2, r2, #15
+    orr.w32.wrap r0, r0, r2
+    shli.w32 r3, r3, #16
+    orr.w32.wrap r0, r0, r3
+    ret
+
+; sh_enc_bitfield(r0=op6, r1=rd, r2=ra, r3=lsb, r4=width) -> r0=u32
+sh_enc_bitfield:
+    subi.w32 r4, r4, #1
+    shli.w32 r0, r0, #2
+    orri.w32 r0, r0, #1
+    shli.w32 r1, r1, #8
+    orr.w32.wrap r0, r0, r1
+    shli.w32 r2, r2, #13
+    orr.w32.wrap r0, r0, r2
+    shli.w32 r3, r3, #18
+    orr.w32.wrap r0, r0, r3
+    shli.w32 r4, r4, #24
+    orr.w32.wrap r0, r0, r4
+    ret
+
+; sh_enc_mem_imm(r0=op6, r1=rt, r2=base, r3=width, r4=off8) -> r0=u32
+sh_enc_mem_imm:
+    b sh_enc_alui
+
+; sh_enc_mem_idx(r0=op6, r1=rt, r2=base, r3=idx, r4=width, r5=scale) -> r0=u32
+sh_enc_mem_idx:
+    b sh_enc_alu
+
+; sh_enc_mem_long(r0=op6 [0x06 or 0x07], r1=rt, r2=base, r3=width, r4=off21) -> r0=u48
+sh_enc_mem_long:
+    subi.w64 r3, r3, #1
+    movz r5, #0xffff, lsl #0
+    movk r5, #0x1f, lsl #16 ; 21-bit mask 0x1fffff
+    and.w64.wrap r4, r4, r5
+    shli.w64 r4, r4, #27
+    shli.w64 r3, r3, #21
+    orr.w64.wrap r4, r4, r3
+    shli.w64 r2, r2, #16
+    orr.w64.wrap r4, r4, r2
+    shli.w64 r1, r1, #8
+    orr.w64.wrap r4, r4, r1
+    shli.w64 r0, r0, #2
+    orri.w64 r0, r0, #2
+    orr.w64.wrap r0, r0, r4
+    ret
+
+; sh_enc_cbz(r0=is_cbnz, r1=rt, r2=delta_bytes) -> r0=u32
+sh_enc_cbz:
+    enter #0, #2
+    mov.s r16, r0
+    mov.s r17, r1
+    sari.w64 r0, r2, #1
+    movi r1, #19
+    call sh_pack_signed
+    shli.w64 r0, r0, #13
+    shli.w64 r17, r17, #8
+    orr.w64.wrap r0, r0, r17
+    movi r2, #0xe9 ; 1 | (0x3a << 2)
+    cbz r16, .ecbz_go
+    movi r2, #0xed ; 1 | (0x3b << 2)
+.ecbz_go:
+    orr.w64.wrap r0, r0, r2
+    leave #0, #2
+    ret
+
+; sh_enc_enter_leave(r0=is_leave, r1=frame_bytes, r2=saved_regs) -> r0=u32
+sh_enc_enter_leave:
+    bextu.w16 r1, r1, #0
+    shli.w32 r1, r1, #8
+    shli.w32 r2, r2, #24
+    orr.w32.wrap r1, r1, r2
+    movi r3, #0xd9 ; 1 | (0x36 << 2)
+    cbz r0, .eel_go
+    movi r3, #0xdd ; 1 | (0x37 << 2)
+.eel_go:
+    orr.w32.wrap r0, r1, r3
+    ret
+
+; sh_enc_hostcall(r0=id, r1=flags) -> r0=u32
+sh_enc_hostcall:
+    bextu.w16 r0, r0, #0
+    shli.w32 r0, r0, #8
+    andi.w32 r1, r1, #0xff
+    shli.w32 r1, r1, #24
+    orr.w32.wrap r0, r0, r1
+    orri.w32 r0, r0, #0xe1 ; 1 | (0x38 << 2)
+    ret
+
+; sh_enc_movi32(r0=rd, r1=sext, r2=imm32) -> r0=u48
+sh_enc_movi32:
+    movi32 r3, #0xFFFFFFFF
+    and.w64.wrap r2, r2, r3
+    shli.w64 r2, r2, #16
+    shli.w64 r1, r1, #13
+    shli.w64 r0, r0, #8
+    orr.w64.wrap r0, r0, r1
+    orr.w64.wrap r0, r0, r2
+    orri.w64 r0, r0, #0x12 ; 2 | (0x04 << 2)
+    ret
+
+; sh_enc_movi48(r0=rd, r1=sext, r2=imm48) -> r0=u64
+sh_enc_movi48:
+    shli.w64 r2, r2, #16
+    shli.w64 r1, r1, #13
+    shli.w64 r0, r0, #8
+    orr.w64.wrap r0, r0, r1
+    orr.w64.wrap r0, r0, r2
+    orri.w64 r0, r0, #0x03 ; 3 | (0x00 << 2)
+    ret
+
+; sh_enc_64_r3(r0=op6, r1=r1, r2=r2, r3=r3) -> r0=u64
+sh_enc_64_r3:
+    shli.w64 r0, r0, #2
+    orri.w64 r0, r0, #3
+    shli.w64 r1, r1, #8
+    orr.w64.wrap r0, r0, r1
+    shli.w64 r2, r2, #13
+    orr.w64.wrap r0, r0, r2
+    shli.w64 r3, r3, #18
+    orr.w64.wrap r0, r0, r3
+    ret
