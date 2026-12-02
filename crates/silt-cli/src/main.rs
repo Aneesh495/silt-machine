@@ -304,6 +304,7 @@ fn cmd_debug(args: &[String]) -> Result<i64, String> {
     let mut input: Option<String> = None;
     let mut script: Option<String> = None;
     let mut fuel = DEFAULT_FUEL;
+    let mut allow_fs: Option<PathBuf> = None;
     let mut prog_args = Vec::new();
 
     let mut i = 0;
@@ -316,6 +317,10 @@ fn cmd_debug(args: &[String]) -> Result<i64, String> {
             "--fuel" => {
                 i += 1;
                 fuel = args.get(i).ok_or("missing fuel")?.parse().map_err(|_| "invalid fuel")?;
+            }
+            "--allow-fs" => {
+                i += 1;
+                allow_fs = Some(PathBuf::from(args.get(i).ok_or("missing dir after --allow-fs")?));
             }
             "--" => {
                 prog_args.extend(args[i + 1..].iter().cloned());
@@ -331,7 +336,13 @@ fn cmd_debug(args: &[String]) -> Result<i64, String> {
     let exe = load_or_assemble(&in_path)?;
     let mut full_args = vec![in_path];
     full_args.extend(prog_args);
-    let mut dbg = Debugger::new(exe, HostPolicy::default(), full_args, vec![], fuel)?;
+    let policy = HostPolicy {
+        allow_fs: allow_fs.is_some(),
+        allowed_dir: allow_fs,
+        deterministic_clock: true,
+        max_output_bytes: 64 * 1024 * 1024,
+    };
+    let mut dbg = Debugger::new(exe, policy, full_args, vec![], fuel)?;
 
     if let Some(sp) = script {
         let s = std::fs::read_to_string(&sp).map_err(|e| format!("read {sp}: {e}"))?;

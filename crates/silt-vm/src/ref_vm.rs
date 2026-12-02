@@ -299,14 +299,14 @@ impl ReferenceVm {
                 self.pc = tgt;
             }
             Instruction::Cbz { rt, offset_bytes } => {
-                if self.get_reg(rt).as_bits() == 0 {
+                if self.get_reg(rt).is_zero() {
                     self.pc = self.branch_rel(offset_bytes as i64)?;
                 } else {
                     self.pc = next_pc;
                 }
             }
             Instruction::Cbnz { rt, offset_bytes } => {
-                if self.get_reg(rt).as_bits() != 0 {
+                if !self.get_reg(rt).is_zero() {
                     self.pc = self.branch_rel(offset_bytes as i64)?;
                 } else {
                     self.pc = next_pc;
