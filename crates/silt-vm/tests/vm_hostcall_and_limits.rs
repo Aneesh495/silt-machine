@@ -154,3 +154,18 @@ _start:
     assert_eq!(ro.stop, oo.stop);
     assert!(matches!(ro.stop, StopReason::Trap(TrapReason::HostCallFailed(_))));
 }
+
+#[test]
+fn vms_refuse_oversized_bss_instead_of_aborting() {
+    let src = ".global _start\n.bss\nbuf: .space 16\n.text\n_start:\n  movi r0, #0\n  halt\n";
+    let mut exe = assemble_and_link_single("bss", "bss.silt", src, "_start").expect("assemble");
+    // Before the check, u64::MAX panicked with "capacity overflow" and
+    // 16 GiB aborted the process on allocation failure.
+    for bss in [silt_obj::MAX_BSS_BYTES + 1, 16 << 30, u64::MAX] {
+        exe.bss_bytes = bss;
+        let r = ReferenceVm::from_executable(&exe, HostPolicy::default(), vec![], vec![], 1000);
+        assert!(matches!(r, Err(TrapReason::OutOfBounds)), "ref bss={bss}");
+        let o = OptimizedVm::from_executable(&exe, HostPolicy::default(), vec![], vec![], 1000);
+        assert!(matches!(o, Err(TrapReason::OutOfBounds)), "opt bss={bss}");
+    }
+}

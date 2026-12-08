@@ -67,6 +67,11 @@ impl ReferenceVm {
         stdin: Vec<u8>,
         fuel: u64,
     ) -> Result<Self, TrapReason> {
+        // .bss is allocated eagerly; refuse sizes beyond the format limit
+        // rather than aborting on allocation.
+        if exe.bss_bytes > silt_obj::MAX_BSS_BYTES {
+            return Err(TrapReason::OutOfBounds);
+        }
         let boundaries = scan_boundaries(&exe.text).map_err(|_| TrapReason::ReservedOpcode)?;
         let code_boundaries: HashSet<usize> = boundaries.into_iter().collect();
         let allow_unchecked = (exe.features & silt_obj::FEATURE_ALLOW_UNCHECKED) != 0;
