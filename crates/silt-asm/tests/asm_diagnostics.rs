@@ -91,3 +91,45 @@ _start:
     let err = assemble_source("dup_dot", "dup_dot.silt", dup_src).unwrap_err().to_string();
     assert!(err.contains("duplicate") && err.contains(".L1"), "got: {err}");
 }
+
+#[test]
+fn rejects_negative_or_oversized_space_and_bad_align() {
+    let prog = |dirs: &str, sec: &str| {
+        format!(".global _start\n{sec}\nmsg: .ascii \"AB\"\n{dirs}\nend: .u8 7\n.text\n_start:\n  halt\n")
+    };
+    // Before this check, ".space -1" in .rodata wrapped around and silently
+    // dropped the preceding "B", and in .bss it produced a 2^64-1 byte section.
+    for (dirs, want) in [
+        (".space -1", "between 0 and"),
+        (".zero -4096", "between 0 and"),
+        (".space 1073741825", "between 0 and"),
+        (".align 3", "power of two"),
+        (".align -8", "power of two"),
+        (".align 8192", "power of two"),
+    ] {
+        for sec in [".rodata", ".data"] {
+            let err = assemble_and_link_single("sp", "sp.silt", &prog(dirs, sec), "_start").unwrap_err();
+            assert!(err.contains("sp.silt:4:") && err.contains(want), "{sec} {dirs}: got {err}");
+        }
+    }
+    let bss = |dirs: &str| format!(".global _start\n.bss\nbuf: .space 5\n{dirs}\n.text\n_start:\n  halt\n");
+    for (dirs, want) in [(".space -1", "between 0 and"), (".align 3", "power of two")] {
+        let err = assemble_and_link_single("bss", "bss.silt", &bss(dirs), "_start").unwrap_err();
+        assert!(err.contains("bss.silt:4:") && err.contains(want), "bss {dirs}: got {err}");
+    }
+
+    // Valid forms keep working: .space 0 adds nothing, .align 0 and 1 are no-ops.
+    for (dirs, rodata) in [
+        (".space 0", &[b'A', b'B', 7][..]),
+        (".space 2", &[b'A', b'B', 0, 0, 7][..]),
+        (".align 0", &[b'A', b'B', 7][..]),
+        (".align 1", &[b'A', b'B', 7][..]),
+        (".align 4", &[b'A', b'B', 0, 0, 7][..]),
+        (".align 4096", &[b'A', b'B'][..]),
+    ] {
+        let exe = assemble_and_link_single("ok", "ok.silt", &prog(dirs, ".rodata"), "_start").expect(dirs);
+        assert_eq!(&exe.rodata[..rodata.len()], rodata, "{dirs}");
+    }
+    let exe = assemble_and_link_single("bss", "bss.silt", &bss(".align 4"), "_start").expect("bss align");
+    assert_eq!(exe.bss_bytes, 8);
+}
