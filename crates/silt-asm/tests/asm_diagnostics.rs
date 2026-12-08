@@ -173,3 +173,44 @@ fn rejects_data_values_that_do_not_fit_their_directive() {
         assert_eq!(&exe.rodata[1..1 + bytes.len()], &bytes[..], "{dirs}");
     }
 }
+
+#[test]
+fn rejects_instruction_immediates_that_would_be_truncated() {
+    let prog = |line: &str| format!(".global _start\n.text\n_start:\n  {line}\n  halt\n");
+    // Before this check the parser cast immediates with `as`, so these assembled to
+    // different values (e.g. "trap 70000" became "trap #4464", "movi32 r1, 0x100000000"
+    // became "movi32 r1, #0x0", "shli.w64 r1, r2, 300" became a shift by 44).
+    for (line, want) in [
+        ("trap 70000", "trap code 70000"),
+        ("trap -1", "trap code -1"),
+        ("movz r1, 70000", "movz/movk imm16 70000"),
+        ("movk r1, -1", "movz/movk imm16 -1"),
+        ("movi32 r1, 0x100000000", "does not fit in 32 bits"),
+        ("movi48 r1, 0x2000000000000", "does not fit in 48 bits"),
+        ("enter 70000, 1", "frame size 70000"),
+        ("leave 16, 300", "saved register count 300"),
+        ("hostcall 70000", "hostcall id 70000"),
+        ("hostcall 1, 300", "hostcall flags 300"),
+        ("addi.w64 r1, r2, 40000", "ALU immediate 40000"),
+        ("shli.w64 r1, r2, 300", "shift amount 300"),
+        ("bextu.w8 r1, r2, 300", "bitfield lsb 300"),
+    ] {
+        let err = assemble_and_link_single("imm", "imm.silt", &prog(line), "_start").unwrap_err();
+        assert!(err.contains("imm.silt:4:") && err.contains(want), "{line}: got {err}");
+    }
+
+    // In-range values, including the signed spellings, still assemble.
+    for line in [
+        "trap 65535",
+        "movz r1, 65535",
+        "movi32 r1, 0xFFFFFFFF",
+        "movi32.s r1, -2147483648",
+        "movi48 r1, 0xFFFFFFFFFFFF",
+        "movi48.s r1, -1",
+        "hostcall 1, 255",
+        "addi.w64 r1, r2, -128",
+        "shli.w64 r1, r2, 63",
+    ] {
+        assemble_and_link_single("ok", "ok.silt", &prog(line), "_start").expect(line);
+    }
+}
