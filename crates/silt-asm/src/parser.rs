@@ -15,6 +15,16 @@ const MAX_SPACE_BYTES: u64 = 1 << 30;
 /// Largest `.align`: the linker places each section on a 4096-byte page, so a
 /// stricter alignment could not be honoured.
 const MAX_ALIGN_BYTES: u64 = 4096;
+/// Largest bit alignment accepted by `.alignbits` (the byte alignment limit, in bits).
+const MAX_ALIGN_BITS: i128 = (MAX_ALIGN_BYTES as i128) * 8;
+
+/// True when `v` is representable in `width` bits as either a signed or an unsigned value,
+/// i.e. `-(2^(width-1)) <= v <= 2^width - 1`.
+fn imm_fits_width(v: i128, width: u32) -> bool {
+    let max = (1i128 << width) - 1;
+    let min = -(1i128 << (width - 1));
+    (min..=max).contains(&v)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelaxKind {
@@ -484,7 +494,11 @@ impl<'a> LineParser<'a> {
                     return Err(self.err(".bits width must be 1..=64"));
                 }
                 self.expect_comma()?;
-                let val = self.expect_imm()? as u64;
+                let val = self.expect_imm()?;
+                if !imm_fits_width(val, w as u32) {
+                    return Err(self.err(format!(".bits value {val} does not fit in {w} bits")));
+                }
+                let val = val as u64;
                 match *cur_sec {
                     SectionKind::Rodata => ro_bits.push_bits(w as u8, val),
                     SectionKind::Data => rw_bits.push_bits(w as u8, val),
@@ -492,7 +506,11 @@ impl<'a> LineParser<'a> {
                 }
             }
             ".alignbits" => {
-                let a = self.expect_imm()? as usize;
+                let a = self.expect_imm()?;
+                if !(0..=MAX_ALIGN_BITS).contains(&a) {
+                    return Err(self.err(format!(".alignbits must be between 0 and {MAX_ALIGN_BITS} bits, got {a}")));
+                }
+                let a = a as usize;
                 match *cur_sec {
                     SectionKind::Rodata => ro_bits.align_bits(a),
                     SectionKind::Data => rw_bits.align_bits(a),
@@ -515,6 +533,15 @@ impl<'a> LineParser<'a> {
                         target_vec.push(DataItem::SymAbs32 { symbol: sym, addend: 0 });
                     } else {
                         let v = self.expect_imm()?;
+                        let width = match dir {
+                            ".u8" | ".bytes" => 8,
+                            ".u16" => 16,
+                            ".u32" => 32,
+                            _ => 64,
+                        };
+                        if !imm_fits_width(v, width) {
+                            return Err(self.err(format!("{dir} value {v} does not fit in {width} bits")));
+                        }
                         let bytes = match dir {
                             ".u8" | ".bytes" => vec![v as u8],
                             ".u16" => (v as u16).to_le_bytes().to_vec(),
