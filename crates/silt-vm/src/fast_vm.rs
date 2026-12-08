@@ -42,6 +42,11 @@ impl OptimizedVm {
         stdin: Vec<u8>,
         fuel: u64,
     ) -> Result<Self, TrapReason> {
+        // .bss is allocated eagerly; refuse sizes beyond the format limit
+        // rather than aborting on allocation.
+        if exe.bss_bytes > silt_obj::MAX_BSS_BYTES {
+            return Err(TrapReason::OutOfBounds);
+        }
         let mut pc_to_slot = vec![u32::MAX; exe.text.len()];
         let mut raw_decoded = Vec::new();
         let mut pc = 0usize;

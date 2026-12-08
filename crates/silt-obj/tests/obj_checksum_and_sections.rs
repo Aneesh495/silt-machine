@@ -280,3 +280,47 @@ fn static_verifier_enforces_capmode_gates_and_symbol_bounds() {
     );
     assert!(matches!(verify_executable(&bad_sym), Err(ObjError::Malformed(_))));
 }
+
+#[test]
+fn verifier_and_linker_reject_bss_beyond_limit() {
+    use silt_obj::{verify_executable_bytes, MAX_BSS_BYTES};
+    let text = encode_stream(&[Instruction::Halt]);
+    let start = Symbol {
+        name: "_start".into(),
+        section: SectionKind::Text,
+        offset: 0,
+        binding: SymBinding::Global,
+        size: 0,
+    };
+    let mut obj = simple_obj("bss", text, vec![start], Vec::new());
+
+    // At the limit: links and verifies.
+    obj.bss_bytes = MAX_BSS_BYTES;
+    let exe = link_objects(&[obj.clone()], "_start").expect("link at limit");
+    assert_eq!(verify_executable(&exe).expect("verify at limit").bss_bytes, MAX_BSS_BYTES);
+
+    // One module over the limit, or two modules that add up past it, fail to link.
+    obj.bss_bytes = MAX_BSS_BYTES + 1;
+    let err = link_objects(&[obj.clone()], "_start").unwrap_err().to_string();
+    assert!(err.contains("exceeds"), "got {err}");
+    let mut half = obj.clone();
+    half.bss_bytes = MAX_BSS_BYTES / 2 + 16;
+    let mut other = half.clone();
+    other.module_name = "bss2".into();
+    other.symbols.clear();
+    assert!(link_objects(&[half, other], "_start").is_err());
+
+    // A well-formed container (valid CRC and digest) that declares a huge
+    // .bss is rejected by the verifier instead of being handed to a VM.
+    for bss in [MAX_BSS_BYTES + 1, u64::MAX] {
+        let mut big = exe.clone();
+        big.bss_bytes = bss;
+        big.payload_sha256 = SiltExecutable::compute_digest(
+            &big.text, &big.rodata, &big.data, big.bss_bytes, big.entry_offset, big.features,
+        );
+        let raw = big.to_bytes();
+        assert_eq!(SiltExecutable::from_bytes(&raw).expect("container parses").bss_bytes, bss);
+        let err = verify_executable_bytes(&raw).unwrap_err().to_string();
+        assert!(err.contains(".bss size") && err.contains("exceeds"), "bss={bss}: got {err}");
+    }
+}

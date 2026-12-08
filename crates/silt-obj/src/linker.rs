@@ -2,7 +2,7 @@
 
 use crate::format::{
     ObjError, RelocKind, Relocation, SectionKind, SiltExecutable, SiltObject, SourceMapEntry,
-    SymBinding, Symbol, FEATURE_ALLOW_UNCHECKED, FEATURE_SAFE_CAP, KNOWN_FEATURES_MASK,
+    SymBinding, Symbol, FEATURE_ALLOW_UNCHECKED, FEATURE_SAFE_CAP, KNOWN_FEATURES_MASK, MAX_BSS_BYTES,
 };
 use silt_isa::{decode, encode, scan_boundaries, Instruction};
 use std::collections::{BTreeMap, HashSet};
@@ -75,6 +75,11 @@ pub fn link_objects(objects: &[SiltObject], entry_symbol: &str) -> Result<SiltEx
             .ok_or_else(|| ObjError::Malformed("bss size overflow".into()))?;
 
         placements.push(ModulePlacement { text_base, rodata_base, data_base, bss_base });
+    }
+    if bss_bytes > MAX_BSS_BYTES {
+        return Err(ObjError::Malformed(format!(
+            "linked .bss size {bss_bytes} exceeds the {MAX_BSS_BYTES} byte limit"
+        )));
     }
 
     // Section virtual offsets in unified address space:

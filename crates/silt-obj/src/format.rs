@@ -12,6 +12,11 @@ pub const FEATURE_SAFE_CAP: u32 = 1 << 0;
 pub const FEATURE_ALLOW_UNCHECKED: u32 = 1 << 1;
 pub const KNOWN_FEATURES_MASK: u32 = FEATURE_SAFE_CAP | FEATURE_ALLOW_UNCHECKED;
 
+/// Largest .bss an executable may declare (1 GiB). The VMs allocate .bss
+/// eagerly, so a larger, corrupt, or hostile size is rejected up front
+/// instead of aborting the process when it is allocated.
+pub const MAX_BSS_BYTES: u64 = 1 << 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SectionKind {
