@@ -294,15 +294,30 @@ impl<'a> LineParser<'a> {
         }
     }
 
+    /// Parses an immediate and converts it to `T` without truncation.
+    fn expect_imm_as<T: TryFrom<i128>>(&mut self, what: &str) -> Result<T, AsmError> {
+        let v = self.expect_imm()?;
+        T::try_from(v).map_err(|_| self.err(format!("{what} {v} is out of range")))
+    }
+
+    /// Parses an immediate that must fit in `width` bits (signed or unsigned spelling).
+    fn expect_imm_fits(&mut self, width: u32, what: &str) -> Result<i128, AsmError> {
+        let v = self.expect_imm()?;
+        if !imm_fits_width(v, width) {
+            return Err(self.err(format!("{what} immediate {v} does not fit in {width} bits")));
+        }
+        Ok(v)
+    }
+
     fn expect_sym_or_imm_target(&mut self) -> Result<(Option<String>, i64), AsmError> {
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Ident(_))) {
             let sym = self.expect_ident()?;
             let addend = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Plus)) {
                 self.pos += 1;
-                self.expect_imm()? as i64
+                self.expect_imm_as::<i64>("symbol addend")?
             } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus)) {
                 self.pos += 1;
-                -(self.expect_imm()? as i64)
+                -(self.expect_imm_as::<i64>("symbol addend")?)
             } else {
                 0
             };
@@ -646,10 +661,10 @@ impl<'a> LineParser<'a> {
             if !matches!(self.next().map(|t| &t.kind), Some(TokenKind::LBracket)) {
                 return Err(self.err("expected `[hi:lo]=val` in @bits"));
             }
-            let hi = self.expect_imm()? as u8;
+            let hi = self.expect_imm_as::<u8>("@bits field hi bit")?;
             let lo = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Colon)) {
                 self.pos += 1;
-                self.expect_imm()? as u8
+                self.expect_imm_as::<u8>("@bits field lo bit")?
             } else {
                 hi
             };
@@ -659,7 +674,7 @@ impl<'a> LineParser<'a> {
             if !matches!(self.next().map(|t| &t.kind), Some(TokenKind::Equals)) {
                 return Err(self.err("expected `=` in @bits field"));
             }
-            let value = self.expect_imm()? as u64;
+            let value = self.expect_imm_fits(64, "@bits field value")? as u64;
             patches.push(RawFieldPatch { name: "bitfield", hi, lo, value });
         }
         if !matches!(self.next().map(|t| &t.kind), Some(TokenKind::RParen)) {
@@ -679,11 +694,11 @@ impl<'a> LineParser<'a> {
             "ret" => return fixed(Instruction::Ret),
             "halt" => return fixed(Instruction::Halt),
             "trap.s" => {
-                let code = self.expect_imm()? as u16;
+                let code = self.expect_imm_as::<u16>("trap code")?;
                 return fixed(Instruction::TrapS { code });
             }
             "trap" => {
-                let code = self.expect_imm()? as u16;
+                let code = self.expect_imm_as::<u16>("trap code")?;
                 return fixed(Instruction::Trap { code });
             }
             "mov" | "mov.s" => {
@@ -725,7 +740,7 @@ impl<'a> LineParser<'a> {
                 let keep = mnem == "movk";
                 let rd = self.expect_reg()?;
                 self.expect_comma()?;
-                let imm16 = self.expect_imm()? as u16;
+                let imm16 = self.expect_imm_as::<u16>("movz/movk imm16")?;
                 let mut hw = 0u8;
                 if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                     self.pos += 1;
@@ -752,13 +767,16 @@ impl<'a> LineParser<'a> {
                 if let Some(target) = sym_opt {
                     return Ok(vec![TextItem::Movi32Sym { rd, target, span: sp.clone() }]);
                 }
+                if !imm_fits_width(val as i128, 32) {
+                    return Err(self.err(format!("{mnem} immediate {val} does not fit in 32 bits")));
+                }
                 return fixed(Instruction::Movi32 { rd, sext, imm32: val as u32 });
             }
             "movi48" | "movi48.s" => {
                 let sext = mnem == "movi48.s";
                 let rd = self.expect_reg()?;
                 self.expect_comma()?;
-                let imm48 = (self.expect_imm()? as u64) & ((1u64 << 48) - 1);
+                let imm48 = (self.expect_imm_fits(48, mnem)? as u64) & ((1u64 << 48) - 1);
                 return fixed(Instruction::Movi48 { rd, sext, imm48 });
             }
             "rdflags" => {
@@ -778,22 +796,22 @@ impl<'a> LineParser<'a> {
                 return fixed(Instruction::Br { target });
             }
             "enter" => {
-                let frame_bytes = self.expect_imm()? as u16;
+                let frame_bytes = self.expect_imm_as::<u16>("frame size")?;
                 self.expect_comma()?;
-                let saved_regs = self.expect_imm()? as u8;
+                let saved_regs = self.expect_imm_as::<u8>("saved register count")?;
                 return fixed(Instruction::Enter { frame_bytes, saved_regs });
             }
             "leave" => {
-                let frame_bytes = self.expect_imm()? as u16;
+                let frame_bytes = self.expect_imm_as::<u16>("frame size")?;
                 self.expect_comma()?;
-                let saved_regs = self.expect_imm()? as u8;
+                let saved_regs = self.expect_imm_as::<u8>("saved register count")?;
                 return fixed(Instruction::Leave { frame_bytes, saved_regs });
             }
             "hostcall" => {
-                let id = self.expect_imm()? as u16;
+                let id = self.expect_imm_as::<u16>("hostcall id")?;
                 let flags = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                     self.pos += 1;
-                    self.expect_imm()? as u8
+                    self.expect_imm_as::<u8>("hostcall flags")?
                 } else {
                     0
                 };
@@ -1066,7 +1084,7 @@ impl<'a> LineParser<'a> {
         let base = self.expect_reg()?;
         let off = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
             self.pos += 1;
-            self.expect_imm()? as i32
+            self.expect_imm_as::<i32>("memory offset")?
         } else {
             0
         };
@@ -1097,7 +1115,7 @@ impl<'a> LineParser<'a> {
             "u" | "s" | "imm" | "l" => {
                 let off = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                     self.pos += 1;
-                    self.expect_imm()? as i32
+                    self.expect_imm_as::<i32>("memory offset")?
                 } else {
                     0
                 };
@@ -1198,14 +1216,14 @@ impl<'a> LineParser<'a> {
             if imm_op == AluImmOp::Cmpi {
                 let ra = self.expect_reg()?;
                 self.expect_comma()?;
-                let imm = self.expect_imm()? as i16;
+                let imm = self.expect_imm_as::<i16>("ALU immediate")?;
                 return fixed(Instruction::AluImm { op: imm_op, width, rd: Reg::ZR, ra, imm });
             }
             let rd = self.expect_reg()?;
             self.expect_comma()?;
             let ra = self.expect_reg()?;
             self.expect_comma()?;
-            let imm = self.expect_imm()? as i16;
+            let imm = self.expect_imm_as::<i16>("ALU immediate")?;
             return fixed(Instruction::AluImm { op: imm_op, width, rd, ra, imm });
         }
 
@@ -1224,7 +1242,7 @@ impl<'a> LineParser<'a> {
             self.expect_comma()?;
             let ra = self.expect_reg()?;
             self.expect_comma()?;
-            let shift = self.expect_imm()? as u8;
+            let shift = self.expect_imm_as::<u8>("shift amount")?;
             return fixed(Instruction::ShiftImm { kind: sh_kind, width, rd, ra, shift });
         }
 
@@ -1238,7 +1256,7 @@ impl<'a> LineParser<'a> {
             self.expect_comma()?;
             let ra = self.expect_reg()?;
             self.expect_comma()?;
-            let lsb = self.expect_imm()? as u8;
+            let lsb = self.expect_imm_as::<u8>("bitfield lsb")?;
             return fixed(match base_op {
                 "bextu" => Instruction::BextU { rd, ra, lsb, width },
                 "bexts" => Instruction::BextS { rd, ra, lsb, width },
