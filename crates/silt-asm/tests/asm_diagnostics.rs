@@ -214,3 +214,25 @@ fn rejects_instruction_immediates_that_would_be_truncated() {
         assemble_and_link_single("ok", "ok.silt", &prog(line), "_start").expect(line);
     }
 }
+
+#[test]
+fn lexer_errors_report_the_real_source_line() {
+    // Lines are lexed one at a time after macro expansion; before this fix every
+    // lexer error (bad literal, bad escape, unterminated string) said line 1.
+    for (line, want) in [
+        ("  movi r1, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "invalid integer literal"),
+        ("  movi r1, 0x", "invalid integer literal"),
+        ("  movi r1, '\\q'", "unknown char escape"),
+        ("msg: .ascii \"\\xZZ\"", "invalid \\xHH escape"),
+        ("msg: .ascii \"abc", "unterminated string literal"),
+    ] {
+        let src = format!(".global _start\n.text\n_start:\n  nop\n\n{line}\n  halt\n");
+        let err = assemble_and_link_single("lex", "lex.silt", &src, "_start").unwrap_err();
+        assert!(err.contains("lex.silt:6:") && err.contains(want), "{line}: got {err}");
+    }
+
+    // Errors inside a macro body point at the line in the macro definition.
+    let src = ".global _start\n.macro bad\n  movi r1, 0b\n.endm\n.text\n_start:\n  nop\n  bad\n  halt\n";
+    let err = assemble_and_link_single("lexm", "lexm.silt", src, "_start").unwrap_err();
+    assert!(err.contains("lexm.silt:3:") && err.contains("invalid integer literal"), "macro: got {err}");
+}
