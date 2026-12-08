@@ -133,3 +133,43 @@ fn rejects_negative_or_oversized_space_and_bad_align() {
     let exe = assemble_and_link_single("bss", "bss.silt", &bss(".align 4"), "_start").expect("bss align");
     assert_eq!(exe.bss_bytes, 8);
 }
+
+#[test]
+fn rejects_data_values_that_do_not_fit_their_directive() {
+    let prog = |dirs: &str| format!(".global _start\n.rodata\nhead: .u8 1\n{dirs}\n.text\n_start:\n  halt\n");
+    // Before this check, values were truncated with `as` casts: ".u8 300" emitted 0x2c,
+    // ".bits 4, 100" kept the low nibble, and ".alignbits 2^40" aborted on allocation.
+    for (dirs, want) in [
+        (".u8 300", "does not fit in 8 bits"),
+        (".u8 -129", "does not fit in 8 bits"),
+        (".u8 1, 2, 256", "does not fit in 8 bits"),
+        (".bytes 256", "does not fit in 8 bits"),
+        (".u16 65536", "does not fit in 16 bits"),
+        (".u16 -32769", "does not fit in 16 bits"),
+        (".u32 0x100000000", "does not fit in 32 bits"),
+        (".u64 0x10000000000000000", "does not fit in 64 bits"),
+        (".u64 -9223372036854775809", "does not fit in 64 bits"),
+        (".bits 4, 16", "does not fit in 4 bits"),
+        (".bits 4, -9", "does not fit in 4 bits"),
+        (".bits 1, 2", "does not fit in 1 bits"),
+        (".alignbits -1", "between 0 and 32768"),
+        (".alignbits 1099511627776", "between 0 and 32768"),
+    ] {
+        let err = assemble_and_link_single("rg", "rg.silt", &prog(dirs), "_start").unwrap_err();
+        assert!(err.contains("rg.silt:4:") && err.contains(want), "{dirs}: got {err}");
+    }
+
+    // Boundary values in both the signed and unsigned ranges still assemble.
+    for (dirs, bytes) in [
+        (".u8 255, -128", vec![0xff, 0x80]),
+        (".u16 65535, -32768", vec![0xff, 0xff, 0x00, 0x80]),
+        (".u32 0xFFFFFFFF, -2147483648", vec![0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0x80]),
+        (".u64 0xFFFFFFFFFFFFFFFF", vec![0xff; 8]),
+        (".u64 -9223372036854775808", vec![0, 0, 0, 0, 0, 0, 0, 0x80]),
+        (".bits 4, 15\n.bits 4, -8", vec![0x8f]),
+        (".bits 3, 1\n.alignbits 32768\n.u8 9", { let mut v = vec![1u8]; v.resize(4096, 0); v.push(9); v }),
+    ] {
+        let exe = assemble_and_link_single("ok", "ok.silt", &prog(dirs), "_start").expect(dirs);
+        assert_eq!(&exe.rodata[1..1 + bytes.len()], &bytes[..], "{dirs}");
+    }
+}
