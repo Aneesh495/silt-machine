@@ -37,7 +37,7 @@ When linking multiple `.slto` inputs in [crates/silt-obj/src/linker.rs](../crate
 | `0` | `.text` | Mixed 16/32/48/64-bit Silt-1 instruction parcels (RX only) |
 | `1` | `.rodata` | Read-only constants, strings, and `.bits` packed data (R only) |
 | `2` | `.data` | Initialized read-write mutable globals (RW only) |
-| `3` | `.bss` | Zero-initialized read-write reservation sized by `bss_bytes: u64` |
+| `3` | `.bss` | Zero-initialized read-write reservation sized by `bss_bytes: u64`, at most `MAX_BSS_BYTES` (1 GiB) after linking; the linker, verifier, and both VMs reject larger sizes |
 | `4` | `Extern` | Unbound imported symbol placeholder (allowed only in `.slto`) |
 
 ### 3.2 Symbol Record Table

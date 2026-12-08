@@ -1,6 +1,6 @@
 //! Independent static verifier for Silt executables and objects.
 
-use crate::format::{ObjError, SectionKind, SiltExecutable, SiltObject, FEATURE_ALLOW_UNCHECKED};
+use crate::format::{ObjError, SectionKind, SiltExecutable, SiltObject, FEATURE_ALLOW_UNCHECKED, MAX_BSS_BYTES};
 use silt_isa::{decode, scan_boundaries, Instruction};
 use std::collections::HashSet;
 
@@ -26,6 +26,12 @@ pub fn verify_executable_bytes(raw: &[u8]) -> Result<(SiltExecutable, Verificati
 pub fn verify_executable(exe: &SiltExecutable) -> Result<VerificationReport, ObjError> {
     if exe.text.is_empty() {
         return Err(ObjError::Malformed("executable has empty .text section".into()));
+    }
+    if exe.bss_bytes > MAX_BSS_BYTES {
+        return Err(ObjError::Malformed(format!(
+            ".bss size {} exceeds the {} byte limit",
+            exe.bss_bytes, MAX_BSS_BYTES
+        )));
     }
     let boundaries = scan_boundaries(&exe.text).map_err(|e| ObjError::IsaError(e.to_string()))?;
     let boundary_set: HashSet<usize> = boundaries.iter().copied().collect();

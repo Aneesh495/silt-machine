@@ -7,7 +7,7 @@ pub mod verifier;
 
 pub use format::{
     ObjError, RelocKind, Relocation, SectionKind, SiltExecutable, SiltObject, SourceMapEntry,
-    SymBinding, Symbol, FEATURE_ALLOW_UNCHECKED, FEATURE_SAFE_CAP,
+    SymBinding, Symbol, FEATURE_ALLOW_UNCHECKED, FEATURE_SAFE_CAP, MAX_BSS_BYTES,
 };
 pub use hash::{crc32, sha256, sha256_hex};
 pub use linker::{link_objects, RODATA_STRIDE_ALIGN};
