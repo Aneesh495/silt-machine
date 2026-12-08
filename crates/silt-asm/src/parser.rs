@@ -175,7 +175,12 @@ pub fn parse_source(module_name: &str, file: &str, src: &str) -> Result<ParsedMo
     };
 
     for el in expanded {
-        let mut toks = lex(&el.file, &el.text)?;
+        // Each expanded line is lexed on its own, so the lexer numbers it line 1;
+        // report lexer errors at the line's real position, as parser errors are.
+        let mut toks = lex(&el.file, &el.text).map_err(|mut e| {
+            e.span.line = el.line;
+            e
+        })?;
         for t in &mut toks {
             t.span.line = el.line;
         }
