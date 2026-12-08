@@ -8,6 +8,14 @@ use silt_isa::instr::{AluImmOp, BranchForm, Instruction, ShiftImmKind};
 use silt_isa::{ArithVariant, BitOpKind, CapQueryKind, CmpOp, Cond, ParcelWidth, Reg, Width};
 use silt_obj::{SectionKind, SymBinding};
 
+/// Largest single `.zero`/`.space` reservation (1 GiB). Negative or larger
+/// sizes are rejected instead of wrapping around.
+const MAX_SPACE_BYTES: u64 = 1 << 30;
+
+/// Largest `.align`: the linker places each section on a 4096-byte page, so a
+/// stricter alignment could not be honoured.
+const MAX_ALIGN_BYTES: u64 = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelaxKind {
     Branch,
@@ -540,23 +548,48 @@ impl<'a> LineParser<'a> {
             }
             ".zero" | ".space" => {
                 flush_sec_bits(*cur_sec, ro_bits, rw_bits, rodata, data);
-                let n = self.expect_imm()? as u64;
+                let v = self.expect_imm()?;
+                if !(0..=MAX_SPACE_BYTES as i128).contains(&v) {
+                    return Err(AsmError {
+                        span: sp.clone(),
+                        message: format!("{dir} size must be between 0 and {MAX_SPACE_BYTES} bytes, got {v}"),
+                    });
+                }
+                let n = v as u64;
                 match *cur_sec {
                     SectionKind::Rodata => rodata.push(DataItem::ZeroBytes(n as usize)),
                     SectionKind::Data => data.push(DataItem::ZeroBytes(n as usize)),
-                    SectionKind::Bss => *bss_bytes += n,
+                    SectionKind::Bss => {
+                        *bss_bytes = bss_bytes.checked_add(n).ok_or_else(|| AsmError {
+                            span: sp.clone(),
+                            message: ".bss size overflows 64 bits".into(),
+                        })?;
+                    }
                     _ => return Err(AsmError { span: sp.clone(), message: ".zero not valid in .text".into() }),
                 }
             }
             ".align" => {
                 flush_sec_bits(*cur_sec, ro_bits, rw_bits, rodata, data);
-                let a = self.expect_imm()? as usize;
+                let v = self.expect_imm()?;
+                // 0 and 1 both mean "no alignment". Anything else must be a
+                // power of two: the .bss path rounds with a bit mask, and the
+                // linker only places sections on 4096-byte boundaries.
+                if !(0..=MAX_ALIGN_BYTES as i128).contains(&v) || (v > 1 && v & (v - 1) != 0) {
+                    return Err(AsmError {
+                        span: sp.clone(),
+                        message: format!(".align must be a power of two no larger than {MAX_ALIGN_BYTES}, got {v}"),
+                    });
+                }
+                let a = v as usize;
                 match *cur_sec {
                     SectionKind::Rodata => rodata.push(DataItem::AlignBytes(a)),
                     SectionKind::Data => data.push(DataItem::AlignBytes(a)),
                     SectionKind::Bss => {
                         let a64 = a.max(1) as u64;
-                        *bss_bytes = (*bss_bytes + a64 - 1) & !(a64 - 1);
+                        *bss_bytes = bss_bytes.checked_add(a64 - 1).ok_or_else(|| AsmError {
+                            span: sp.clone(),
+                            message: ".bss size overflows 64 bits".into(),
+                        })? & !(a64 - 1);
                     }
                     SectionKind::Text | SectionKind::Extern => {}
                 }
