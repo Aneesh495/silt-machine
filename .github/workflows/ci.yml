@@ -16,6 +16,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y graphviz gcc binutils
       - name: Build and test workspace
         run: cargo test --locked --workspace
+      - name: Verify the packaged license
+        run: |
+          cargo build --locked --release -p silt-cli
+          bash scripts/package_release.sh
+          pkg="silt-machine-v0.1.0-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+          tar -xOzf "release/$pkg.tar.gz" "$pkg/LICENSE" > "$RUNNER_TEMP/silt-release-license"
+          cmp LICENSE "$RUNNER_TEMP/silt-release-license"
       - name: Compile C17 seed and runtime
         run: |
           cc -std=c17 -Wall -Wextra -Werror -O2 c_abi/bootstrap_seed.c -o bootstrap_seed
