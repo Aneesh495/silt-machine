@@ -18,7 +18,7 @@ STAGE_DIR="$(mktemp -d)/${PKG_NAME}"
 mkdir -p "$REL_DIR" "$STAGE_DIR/bin" "$STAGE_DIR/c_abi"
 
 cp "$SILT" "$STAGE_DIR/bin/silt"
-cp -R README.md Cargo.toml Cargo.lock Makefile crates stdlib examples selfhost docs scripts "$STAGE_DIR/"
+cp -R LICENSE README.md Cargo.toml Cargo.lock Makefile crates stdlib examples selfhost docs scripts "$STAGE_DIR/"
 cp c_abi/silt_runtime.h c_abi/silt_runtime.c c_abi/bootstrap_seed.c "$STAGE_DIR/c_abi/"
 if [ -f target/bootstrap/stage3.sltx ]; then
     mkdir -p "$STAGE_DIR/prebuilt"
