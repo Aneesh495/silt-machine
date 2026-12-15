@@ -16,11 +16,23 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y graphviz gcc binutils
       - name: Build and test workspace
         run: cargo test --locked --workspace
-      - name: Verify the packaged license and C sources
+      - name: Verify and run the extracted Silt release
         run: |
           cargo build --locked --release -p silt-cli
           bash scripts/package_release.sh
           pkg="silt-machine-v0.1.0-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+          archive=$(realpath "release/$pkg.tar.gz")
+          (cd release && sha256sum --check "$pkg.tar.gz.sha256")
+          detached=$(mktemp -d)
+          trap 'rm -rf "$detached"' EXIT
+          tar -xzf "$archive" -C "$detached"
+          (
+            cd "$detached/$pkg"
+            bin/silt assemble examples/01_cross_byte_parser.silt -o "$detached/example.sltx"
+            bin/silt verify "$detached/example.sltx"
+            output=$(bin/silt run --engine ref "$detached/example.sltx")
+            test "$output" = CROSS_BYTE_PARSER_OK
+          )
           tar -xOzf "release/$pkg.tar.gz" "$pkg/LICENSE" > "$RUNNER_TEMP/silt-release-license"
           cmp LICENSE "$RUNNER_TEMP/silt-release-license"
           for source in c_abi/*.c c_abi/*.h; do
