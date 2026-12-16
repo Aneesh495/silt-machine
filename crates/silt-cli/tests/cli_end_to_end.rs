@@ -145,3 +145,17 @@ fn cli_runs_ex17_crc32_base64_and_fuzz_subcommand_cleanly() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[cfg(unix)]
+#[test]
+fn package_rejects_an_invalid_explicit_binary_before_compiling() {
+    let output = Command::new("bash")
+        .arg(repo_root().join("scripts/test_package_release.sh"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
