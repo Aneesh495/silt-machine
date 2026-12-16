@@ -5,8 +5,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SILT="${SILT_BIN:-target/release/silt}"
-if [ ! -x "$SILT" ]; then
-    cargo build --release -p silt-cli
+if [ ! -f "$SILT" ] || [ ! -x "$SILT" ]; then
+    if [ -n "${SILT_BIN:-}" ]; then
+        printf 'SILT_BIN is not an executable file: %s\n' "$SILT" >&2
+        exit 1
+    fi
+    cargo build --locked --release -p silt-cli
 fi
 
 OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
