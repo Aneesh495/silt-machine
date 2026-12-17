@@ -159,3 +159,22 @@ fn package_rejects_an_invalid_explicit_binary_before_compiling() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn native_rejects_conflicting_artifact_formats_without_overwriting_output() {
+    let td = std::env::temp_dir().join(format!("silt_cli_conflicting_formats_{}", std::process::id()));
+    std::fs::create_dir_all(&td).unwrap();
+    let dest = td.join("artifact");
+    let sentinel = b"existing release artifact";
+    std::fs::write(&dest, sentinel).unwrap();
+    let example = repo_root().join("examples/01_cross_byte_parser.silt");
+    let actual = Command::new(silt_bin())
+        .arg("native").arg(&example)
+        .args(["--reloc", "--darwin-blob", "-o"]).arg(&dest)
+        .output().unwrap();
+    let contents = std::fs::read(&dest).unwrap();
+    std::fs::remove_dir_all(td).unwrap();
+    assert!(!actual.status.success(), "conflicting formats were accepted");
+    assert!(String::from_utf8_lossy(&actual.stderr).contains("--reloc and --darwin-blob are mutually exclusive"));
+    assert_eq!(contents, sentinel);
+}

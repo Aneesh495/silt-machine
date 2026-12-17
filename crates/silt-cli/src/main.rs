@@ -386,6 +386,9 @@ fn cmd_native(args: &[String]) -> Result<i64, String> {
         }
         i += 1;
     }
+    if reloc && darwin_blob {
+        return Err("--reloc and --darwin-blob are mutually exclusive".into());
+    }
     let in_path = input.ok_or("native requires <input.sltx|.silt>")?;
     let out_path = output.ok_or("native requires -o <output>")?;
     let exe = load_or_assemble(&in_path)?;
