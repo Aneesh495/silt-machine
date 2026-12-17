@@ -27,6 +27,20 @@ fixture="$scratch/fixture"
 mkdir -p "$fixture"/{scripts,crates,stdlib,examples,selfhost,docs,c_abi,release}
 cp "$ROOT/scripts/package_release.sh" "$fixture/scripts/"
 touch "$fixture"/{LICENSE,README.md,Cargo.toml,Cargo.lock,Makefile,c_abi/test.c,c_abi/test.h}
+for directory in crates stdlib examples selfhost docs; do
+    touch "$fixture/$directory/fixture.txt"
+done
+printf 'ignored.scratch\n' > "$fixture/.gitignore"
+printf 'committed source\n' > "$fixture/examples/committed.txt"
+git -C "$fixture" init -q
+git -C "$fixture" add .gitignore LICENSE README.md Cargo.toml Cargo.lock Makefile crates stdlib examples selfhost docs c_abi scripts
+git -C "$fixture" -c user.name='Package test fixture' -c user.email='fixture@example.invalid' \
+    -c commit.gpgsign=false commit -qm 'Package input snapshot'
+printf 'working copy edit\n' > "$fixture/examples/committed.txt"
+printf 'generated fixture\n' > "$fixture/examples/ignored.scratch"
+printf 'untracked fixture\n' > "$fixture/examples/untracked.txt"
+printf 'staged fixture\n' > "$fixture/examples/staged.txt"
+git -C "$fixture" add examples/staged.txt
 printf '#!/bin/sh\nexit 0\n' > "$scratch/silt"
 chmod +x "$scratch/silt"
 name="silt-machine-v0.1.0-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m).tar.gz"
@@ -35,13 +49,15 @@ printf 'previous checksum\n' > "$fixture/release/$name.sha256"
 mkdir "$scratch/broken-tools"
 cat > "$scratch/broken-tools/tar" <<'TAR'
 #!/usr/bin/env bash
-test "$1" = -czf
+if [ "$1" != -czf ]; then
+    exec "$REAL_TAR" "$@"
+fi
 printf 'partial archive\n' > "$2"
 exit 17
 TAR
 chmod +x "$scratch/broken-tools/tar"
 status=0
-PATH="$scratch/broken-tools:$PATH" SILT_BIN="$scratch/silt" \
+REAL_TAR="$(command -v tar)" PATH="$scratch/broken-tools:$PATH" SILT_BIN="$scratch/silt" \
     bash "$fixture/scripts/package_release.sh" > "$scratch/tar-log" 2>&1 || status=$?
 test "$status" -eq 17
 if ! grep -Fxq 'previous archive' "$fixture/release/$name"; then
@@ -53,3 +69,12 @@ test "$(find "$fixture/release" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
 SILT_BIN="$scratch/silt" bash "$fixture/scripts/package_release.sh" > "$scratch/success-log"
 (cd "$fixture/release"; if command -v shasum >/dev/null; then shasum -a 256 -c "$name.sha256"; else sha256sum -c "$name.sha256"; fi)
 test "$(find "$fixture/release" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
+
+pkg="${name%.tar.gz}"
+tar -tzf "$fixture/release/$name" > "$scratch/members"
+if grep -E '/(ignored\.scratch|untracked\.txt|staged\.txt)$' "$scratch/members"; then
+    echo "Release archive included files outside the committed source snapshot" >&2
+    exit 1
+fi
+tar -xOzf "$fixture/release/$name" "$pkg/examples/committed.txt" | grep -Fx 'committed source'
+test "$(tar -xOzf "$fixture/release/$name" "$pkg/bin/silt")" = "$(cat "$scratch/silt")"
