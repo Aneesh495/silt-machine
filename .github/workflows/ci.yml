@@ -19,6 +19,7 @@ jobs:
       - name: Verify and run the extracted Silt release
         run: |
           cargo build --locked --release -p silt-cli
+          bash scripts/test_package_release.sh
           bash scripts/package_release.sh
           pkg="silt-machine-v0.1.0-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
           archive=$(realpath "release/$pkg.tar.gz")
