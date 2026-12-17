@@ -17,9 +17,11 @@ OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH_NAME="$(uname -m)"
 REL_DIR="release"
 PKG_NAME="silt-machine-v0.1.0-${OS_NAME}-${ARCH_NAME}"
-STAGE_DIR="$(mktemp -d)/${PKG_NAME}"
-
-mkdir -p "$REL_DIR" "$STAGE_DIR/bin" "$STAGE_DIR/c_abi"
+mkdir -p "$REL_DIR"
+WORK_DIR="$(mktemp -d "$ROOT/$REL_DIR/.package.XXXXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+STAGE_DIR="$WORK_DIR/contents/$PKG_NAME"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/c_abi"
 
 cp "$SILT" "$STAGE_DIR/bin/silt"
 cp -R LICENSE README.md Cargo.toml Cargo.lock Makefile crates stdlib examples selfhost docs scripts "$STAGE_DIR/"
@@ -29,15 +31,17 @@ if [ -f target/bootstrap/stage3.sltx ]; then
     cp target/bootstrap/stage3.sltx "$STAGE_DIR/prebuilt/stage3.sltx"
 fi
 
-TAR_PATH="${ROOT}/${REL_DIR}/${PKG_NAME}.tar.gz"
+TAR_NAME="${PKG_NAME}.tar.gz"
+TAR_PATH="$WORK_DIR/$TAR_NAME"
 (cd "$(dirname "$STAGE_DIR")" && tar -czf "$TAR_PATH" "$PKG_NAME")
-rm -rf "$(dirname "$STAGE_DIR")"
 
 if command -v shasum >/dev/null 2>&1; then
-    (cd "$REL_DIR" && shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+    (cd "$WORK_DIR" && shasum -a 256 "$TAR_NAME" > "$TAR_NAME.sha256")
 else
-    (cd "$REL_DIR" && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+    (cd "$WORK_DIR" && sha256sum "$TAR_NAME" > "$TAR_NAME.sha256")
 fi
 
-ls -lh "$TAR_PATH" "${TAR_PATH}.sha256"
-cat "${TAR_PATH}.sha256"
+mv "$TAR_PATH" "$REL_DIR/$TAR_NAME"
+mv "$TAR_PATH.sha256" "$REL_DIR/$TAR_NAME.sha256"
+ls -lh "$REL_DIR/$TAR_NAME" "$REL_DIR/$TAR_NAME.sha256"
+cat "$REL_DIR/$TAR_NAME.sha256"
