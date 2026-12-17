@@ -21,11 +21,12 @@ mkdir -p "$REL_DIR"
 WORK_DIR="$(mktemp -d "$ROOT/$REL_DIR/.package.XXXXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 STAGE_DIR="$WORK_DIR/contents/$PKG_NAME"
-mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/c_abi"
+mkdir -p "$STAGE_DIR/bin"
 
 cp "$SILT" "$STAGE_DIR/bin/silt"
-cp -R LICENSE README.md Cargo.toml Cargo.lock Makefile crates stdlib examples selfhost docs scripts "$STAGE_DIR/"
-cp c_abi/*.c c_abi/*.h "$STAGE_DIR/c_abi/"
+# Stage the committed source bytes, not files left by the build or test suite.
+git archive --format=tar HEAD -- LICENSE README.md Cargo.toml Cargo.lock Makefile \
+    crates stdlib examples selfhost docs scripts c_abi | tar -xf - -C "$STAGE_DIR"
 if [ -f target/bootstrap/stage3.sltx ]; then
     mkdir -p "$STAGE_DIR/prebuilt"
     cp target/bootstrap/stage3.sltx "$STAGE_DIR/prebuilt/stage3.sltx"
