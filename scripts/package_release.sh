@@ -2,12 +2,17 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# An explicit binary belongs to the invoking shell, not to the source tree.
+SILT="${SILT_BIN:-$ROOT/target/release/silt}"
+case "$SILT" in
+    /*) ;;
+    *) SILT="$PWD/$SILT" ;;
+esac
 cd "$ROOT"
 
-SILT="${SILT_BIN:-target/release/silt}"
 if [ ! -f "$SILT" ] || [ ! -x "$SILT" ]; then
     if [ -n "${SILT_BIN:-}" ]; then
-        printf 'SILT_BIN is not an executable file: %s\n' "$SILT" >&2
+        printf 'SILT_BIN is not an executable file: %s\n' "$SILT_BIN" >&2
         exit 1
     fi
     cargo build --locked --release -p silt-cli

@@ -78,3 +78,10 @@ if grep -E '/(ignored\.scratch|untracked\.txt|staged\.txt)$' "$scratch/members";
 fi
 tar -xOzf "$fixture/release/$name" "$pkg/examples/committed.txt" | grep -Fx 'committed source'
 test "$(tar -xOzf "$fixture/release/$name" "$pkg/bin/silt")" = "$(cat "$scratch/silt")"
+
+# Explicit binary paths are relative to the shell invoking the packager.
+mkdir -p "$scratch/caller dir/program files"
+printf '#!/bin/sh\nprintf "caller-selected Silt\\n"\n' > "$scratch/caller dir/program files/silt"
+chmod +x "$scratch/caller dir/program files/silt"
+(cd "$scratch/caller dir"; SILT_BIN="program files/silt" bash "$fixture/scripts/package_release.sh")
+tar -xOzf "$fixture/release/$name" "$pkg/bin/silt" | cmp - "$scratch/caller dir/program files/silt"
