@@ -85,3 +85,22 @@ printf '#!/bin/sh\nprintf "caller-selected Silt\\n"\n' > "$scratch/caller dir/pr
 chmod +x "$scratch/caller dir/program files/silt"
 (cd "$scratch/caller dir"; SILT_BIN="program files/silt" bash "$fixture/scripts/package_release.sh")
 tar -xOzf "$fixture/release/$name" "$pkg/bin/silt" | cmp - "$scratch/caller dir/program files/silt"
+
+# When Cargo builds outside target/, the packager must use the same output path.
+mkdir "$scratch/custom-tools"
+cat > "$scratch/custom-tools/cargo" <<'CARGO'
+#!/usr/bin/env bash
+set -euo pipefail
+test "$*" = "build --locked --release -p silt-cli"
+mkdir -p "$CARGO_TARGET_DIR/release"
+printf '#!/bin/sh\nprintf "custom Cargo output\\n"\n' > "$CARGO_TARGET_DIR/release/silt"
+chmod +x "$CARGO_TARGET_DIR/release/silt"
+CARGO
+chmod +x "$scratch/custom-tools/cargo"
+(
+    cd "$scratch/caller dir"
+    unset SILT_BIN
+    PATH="$scratch/custom-tools:$PATH" CARGO_TARGET_DIR="alternate target" \
+        bash "$fixture/scripts/package_release.sh"
+)
+tar -xOzf "$fixture/release/$name" "$pkg/bin/silt" | cmp - "$fixture/alternate target/release/silt"

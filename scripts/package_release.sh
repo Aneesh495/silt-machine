@@ -3,7 +3,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # An explicit binary belongs to the invoking shell, not to the source tree.
-SILT="${SILT_BIN:-$ROOT/target/release/silt}"
+# Cargo interprets a relative CARGO_TARGET_DIR from its working directory, ROOT.
+CARGO_OUTPUT="${CARGO_TARGET_DIR:-target}"
+case "$CARGO_OUTPUT" in
+    /*) ;;
+    *) CARGO_OUTPUT="$ROOT/$CARGO_OUTPUT" ;;
+esac
+SILT="${SILT_BIN:-$CARGO_OUTPUT/release/silt}"
 case "$SILT" in
     /*) ;;
     *) SILT="$PWD/$SILT" ;;
