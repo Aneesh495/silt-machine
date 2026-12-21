@@ -38,11 +38,6 @@ cp "$SILT" "$STAGE_DIR/bin/silt"
 # Stage the committed source bytes, not files left by the build or test suite.
 git archive --format=tar HEAD -- LICENSE README.md Cargo.toml Cargo.lock Makefile \
     crates stdlib examples selfhost docs scripts c_abi | tar -xf - -C "$STAGE_DIR"
-if [ -f target/bootstrap/stage3.sltx ]; then
-    mkdir -p "$STAGE_DIR/prebuilt"
-    cp target/bootstrap/stage3.sltx "$STAGE_DIR/prebuilt/stage3.sltx"
-fi
-
 TAR_NAME="${PKG_NAME}.tar.gz"
 TAR_PATH="$WORK_DIR/$TAR_NAME"
 (cd "$(dirname "$STAGE_DIR")" && tar -czf "$TAR_PATH" "$PKG_NAME")

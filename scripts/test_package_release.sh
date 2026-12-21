@@ -66,13 +66,15 @@ if ! grep -Fxq 'previous archive' "$fixture/release/$name"; then
 fi
 grep -Fxq 'previous checksum' "$fixture/release/$name.sha256"
 test "$(find "$fixture/release" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
+mkdir -p "$fixture/target/bootstrap"
+printf 'stale local compiler image\n' > "$fixture/target/bootstrap/stage3.sltx"
 SILT_BIN="$scratch/silt" bash "$fixture/scripts/package_release.sh" > "$scratch/success-log"
 (cd "$fixture/release"; if command -v shasum >/dev/null; then shasum -a 256 -c "$name.sha256"; else sha256sum -c "$name.sha256"; fi)
 test "$(find "$fixture/release" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
 
 pkg="${name%.tar.gz}"
 tar -tzf "$fixture/release/$name" > "$scratch/members"
-if grep -E '/(ignored\.scratch|untracked\.txt|staged\.txt)$' "$scratch/members"; then
+if grep -E '/(ignored\.scratch|untracked\.txt|staged\.txt|stage3\.sltx)$' "$scratch/members"; then
     echo "Release archive included files outside the committed source snapshot" >&2
     exit 1
 fi
