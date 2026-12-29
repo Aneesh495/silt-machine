@@ -74,3 +74,10 @@ dependencies = [
  "silt-isa",
  "silt-obj",
 ]
+
+[[package]]
+name = "silt-web-alu"
+version = "0.1.0"
+dependencies = [
+ "silt-isa",
+]
