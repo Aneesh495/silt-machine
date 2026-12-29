@@ -1,0 +1,67 @@
+name: Silt native ALU browser lab
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo test --locked -p silt-web-alu
+      - run: |
+          cargo build --locked --release -p silt-web-alu --target wasm32-unknown-unknown
+          mkdir -p /tmp/silt-site
+          cp crates/silt-web-alu/site/{index.html,style.css,app.js} /tmp/silt-site/
+          cp target/wasm32-unknown-unknown/release/silt_web_alu.wasm /tmp/silt-site/
+          printf '{"source_revision":"%s"}\n' "$GITHUB_SHA" > /tmp/silt-site/source.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: pip install playwright==1.51.0 && python -m playwright install --with-deps chromium
+      - run: |
+          python3 -m http.server 8765 --directory /tmp/silt-site >/tmp/silt-browser.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 20); do curl --fail --silent http://127.0.0.1:8765/ >/dev/null && break; sleep 1; done
+          python3 crates/silt-web-alu/site/browser_test.py http://127.0.0.1:8765/
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: /tmp/silt-site
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+  production-browser:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: pip install playwright==1.51.0 && python -m playwright install --with-deps chromium
+      - run: python3 crates/silt-web-alu/site/browser_test.py https://aneesh495.github.io/silt-machine/
